@@ -1,0 +1,10 @@
+yfinance>=1.0.0
+pandas>=2.1.4
+numpy>=1.26.2
+requests>=2.31.0
+beautifulsoup4>=4.12.2
+rich>=13.7.0
+feedparser>=6.0.11
+colorama>=0.4.6
+pytz>=2024.1
+vaderSentiment>=3.3.2

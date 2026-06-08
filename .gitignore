@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual environment
+venv/
+
+# OS / editor / agent cruft
+.DS_Store
+.Rhistory
+.claude/
+
+# Scheduled-scan logs
+logs/
+
+# Regenerable runtime data & caches (auto re-fetched; TTL 6h/24h)
+data/last_scan.json
+data/news_cache.json
+data/screener_cache.json
+data/nifty500.json
+data/nse_all_stocks.json
+data/announcements_cache.json
+
+# data/scan_history.jsonl is intentionally kept — it's the accumulated
+# forward-return dataset that validate_thresholds.py / refit_weights.py use.

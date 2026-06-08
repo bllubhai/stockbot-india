@@ -13,6 +13,11 @@ signals. Runs entirely on your machine. No paid services, no API keys, no broker
 
 ---
 
+📋 **New here? See [COMMANDS.md](COMMANDS.md) for the full command cheat-sheet** (every
+scan mode, options, back-testing, and scheduling — grouped by task, Mac & Windows).
+
+---
+
 ## What you get
 
 - A ranked table of every stock with a **BUY / HOLD / SELL** signal + a **data-confidence %**

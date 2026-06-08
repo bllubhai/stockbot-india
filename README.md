@@ -1,26 +1,44 @@
 # StockBot India
 
-A fully local, free-to-run Python tool for the Indian stock market. Scores every
-NSE-listed stock across **7 research factors** using live data from Yahoo Finance,
-Screener.in, and 6 news sources, then prompts for your budget and recommends an
-allocation across the BUY signals.
+**A free, fully-local research tool for the Indian (NSE) stock market.** It scans
+every Nifty 500 stock, scores each across **7 research factors** with live data
+(Yahoo Finance, Screener.in, news + NSE corporate filings), reads the price chart,
+and — once you enter a budget — suggests how to split it across the strongest BUY
+signals. Runs entirely on your machine. No paid services, no API keys, no broker.
 
-It does **not** execute trades, connect to a broker, or run on a schedule.
-It is a research and advisory tool only.
+> ⚠️ **Not investment advice.** StockBot is an educational/research tool. It is not
+> SEBI-registered, does not execute trades, and its signals are **not yet proven to
+> beat the market** (see [Self-calibration](#self-calibration-the-honest-part)).
+> Always do your own research before risking real money.
+
+---
+
+## What you get
+
+- A ranked table of every stock with a **BUY / HOLD / SELL** signal + a **data-confidence %**
+- **Detailed cards** per BUY: why it scored well, chart read, recent news, NSE filings
+- **Red-flag warnings** for SELLs
+- A **budget allocation** across the top BUYs (share counts, ₹ amounts, analyst upside)
 
 ---
 
 ## Quick start
 
+You need **Python 3.10+** and **git**.
+
 ### Mac / Linux
 ```bash
-bash setup.sh
+git clone https://github.com/bllubhai/stockbot-india.git
+cd stockbot-india
+bash setup.sh            # one-time: creates venv, installs dependencies
 source venv/bin/activate
 python3 main.py
 ```
 
 ### Windows
 ```bash
+git clone https://github.com/bllubhai/stockbot-india.git
+cd stockbot-india
 setup.bat
 venv\Scripts\activate
 python main.py

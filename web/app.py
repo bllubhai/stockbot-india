@@ -89,6 +89,11 @@ def get_ohlc(ticker, period):
     return D.fetch_ohlc(ticker, period)
 
 
+@st.cache_data(ttl=120)
+def get_comparison():
+    return D.load_scan_comparison()
+
+
 def chip(signal: str) -> str:
     c = D.SIGNAL_COLORS.get(signal, "#888")
     return f'<span class="sb-chip" style="background:{c}">{signal}</span>'
@@ -146,8 +151,8 @@ st.sidebar.caption(
 )
 
 # ----------------------------------------------------------------------------- tabs
-tab_pulse, tab_sectors, tab_explore, tab_stock = st.tabs(
-    ["🌡️  Market Pulse", "🧭  Sectors", "🔎  Explorer", "🔬  Deep Dive"]
+tab_pulse, tab_sectors, tab_changes, tab_explore, tab_stock = st.tabs(
+    ["🌡️  Market Pulse", "🧭  Sectors", "📈  Changes", "🔎  Explorer", "🔬  Deep Dive"]
 )
 
 # =================================================================== MARKET PULSE
@@ -290,6 +295,91 @@ with tab_sectors:
         }).round(1),
         hide_index=True, width="stretch",
     )
+
+# =================================================================== CHANGES
+with tab_changes:
+    st.subheader("What changed since the last scan")
+    comp = get_comparison()
+    if comp is None:
+        st.info("Need at least two scans to compare. Run another scan in a few days — "
+                "each scan appends to `data/scan_history.jsonl` and this fills in automatically.")
+    else:
+        prev_day, curr_day, cdf = comp
+        names = {t: r.get("name", t) for t, r in get_records().items()}
+        cdf = cdf.copy()
+        cdf["name"] = cdf["ticker"].map(lambda t: names.get(t, t))
+
+        st.caption(f"Comparing **{prev_day}** → **{curr_day}**  ·  {len(cdf):,} stocks in the latest scan")
+
+        ups = cdf[cdf["status"] == "Upgrade"]
+        downs = cdf[cdf["status"] == "Downgrade"]
+        new_sb = cdf[(cdf["status"] == "New") & (cdf["curr_signal"] == "STRONG BUY")]
+
+        k1, k2, k3, k4 = st.columns(4)
+        kpi(k1, "Upgrades", f"{len(ups):,}",
+            '<span style="color:#16c784">signal moved up</span>')
+        kpi(k2, "Downgrades", f"{len(downs):,}",
+            '<span style="color:#ea3943">signal moved down</span>')
+        kpi(k3, "New STRONG BUYs", f"{len(new_sb):,}",
+            '<span style="color:#16c784">fresh on the list</span>')
+        kpi(k4, "Unchanged", f"{int((cdf['status'] == 'Unchanged').sum()):,}",
+            '<span style="color:#8b97a8">same signal</span>')
+
+        st.markdown("")
+        rename = {"ticker": "Ticker", "name": "Company", "prev_signal": "Was",
+                  "curr_signal": "Now", "prev_score": "Score was", "curr_score": "Score now",
+                  "score_delta": "Δ score"}
+        cols = ["ticker", "name", "prev_signal", "curr_signal", "prev_score", "curr_score", "score_delta"]
+        score_cfg = {
+            "Score was": st.column_config.NumberColumn(format="%.1f"),
+            "Score now": st.column_config.NumberColumn(format="%.1f"),
+            "Δ score": st.column_config.NumberColumn(format="%+.1f"),
+        }
+
+        cu, cd = st.columns(2)
+        with cu:
+            st.markdown("#### ⬆️ Upgrades")
+            if len(ups):
+                st.dataframe(
+                    ups.sort_values(["rank_delta", "score_delta"], ascending=False)[cols].rename(columns=rename),
+                    hide_index=True, width="stretch", height=320, column_config=score_cfg,
+                )
+            else:
+                st.caption("No upgrades this scan.")
+        with cd:
+            st.markdown("#### ⬇️ Downgrades")
+            if len(downs):
+                st.dataframe(
+                    downs.sort_values(["rank_delta", "score_delta"])[cols].rename(columns=rename),
+                    hide_index=True, width="stretch", height=320, column_config=score_cfg,
+                )
+            else:
+                st.caption("No downgrades this scan.")
+
+        movers = cdf.dropna(subset=["score_delta"])
+        mg, ml = st.columns(2)
+        with mg:
+            st.markdown("#### 🚀 Biggest score gains")
+            st.dataframe(
+                movers.nlargest(10, "score_delta")[cols].rename(columns=rename),
+                hide_index=True, width="stretch", column_config=score_cfg,
+            )
+        with ml:
+            st.markdown("#### 📉 Biggest score drops")
+            st.dataframe(
+                movers.nsmallest(10, "score_delta")[cols].rename(columns=rename),
+                hide_index=True, width="stretch", column_config=score_cfg,
+            )
+
+        if len(new_sb):
+            st.markdown("#### ✨ New STRONG BUYs (weren't in the previous scan)")
+            st.dataframe(
+                new_sb[["ticker", "name", "curr_signal", "curr_score"]].rename(
+                    columns={"ticker": "Ticker", "name": "Company",
+                             "curr_signal": "Signal", "curr_score": "Score"}),
+                hide_index=True, width="stretch",
+            )
+
 
 # =================================================================== EXPLORER
 with tab_explore:

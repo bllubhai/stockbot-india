@@ -88,10 +88,11 @@ in the browser. It never scans or trades; run a scan first, then:
 python3 web_dashboard.py        # opens http://localhost:8501
 ```
 
-Four tabs: **Market Pulse** (KPIs, signal donut, score histogram, movers), **Sectors**
-(treemap, avg-score bars, signal heatmap), **Explorer** (filterable/sortable table + CSV
-export), and **Deep Dive** (factor radar, live candlestick, score history, chart-read,
-news, filings). A sidebar filters everything by sector, signal, confidence, or search.
+Five tabs: **Market Pulse** (KPIs, signal donut, score histogram, movers), **Sectors**
+(treemap, avg-score bars, signal heatmap), **Changes** (upgrades/downgrades and biggest
+score moves since the last scan), **Explorer** (filterable/sortable table + CSV export),
+and **Deep Dive** (factor radar, live candlestick, score history, chart-read, news,
+filings). A sidebar filters everything by sector, signal, confidence, or search.
 
 ---
 

@@ -28,6 +28,7 @@ Stop it with **Ctrl+C** in the terminal. Run a fresh scan anytime and just refre
 |---|---|
 | **🌡️ Market Pulse** | KPI cards (stocks shown, bullish/bearish counts, market breadth), an interactive signal-distribution donut, a score histogram coloured by signal, and tables of the top gainers / losers / highest scores. |
 | **🧭 Sectors** | A **sector treemap** (box size = number of stocks, colour = average score), an average-score-by-sector bar chart, and a **sector × signal heatmap** showing each sector's bullish/bearish mix. |
+| **📈 Changes** | What moved **since the previous scan**: counts of upgrades / downgrades / new STRONG BUYs, tables of every signal upgrade and downgrade, the biggest score gains and drops, and freshly-appeared STRONG BUYs. (Needs at least two scans on record.) |
 | **🔎 Explorer** | The full universe in a sortable table with a score progress-bar column, plus a one-click **CSV download** of whatever you've filtered. |
 | **🔬 Deep Dive** | Pick any stock: a **factor radar chart** (all 7 factors), a **live 6-month candlestick** (pulled fresh from Yahoo Finance), a **score-history line** from your accumulated scans, plus the chart-read signals, recent news, and NSE filings. |
 

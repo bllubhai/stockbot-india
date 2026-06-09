@@ -136,6 +136,70 @@ def load_history(ticker: str) -> pd.DataFrame:
     return df.dropna(subset=["date"]).sort_values("date")
 
 
+def load_scan_comparison(min_records: int = 50):
+    """Compare the two most recent substantial scans.
+
+    Returns (prev_date, curr_date, DataFrame) or None if there aren't two scans
+    with at least `min_records` stocks each. The frame has one row per ticker that
+    appears in the latest scan, with its signal/score then vs now and a status of
+    Upgrade / Downgrade / Unchanged / New. Pure read of scan_history.jsonl — no
+    scoring logic here, just a diff.
+    """
+    if not os.path.exists(HISTORY):
+        return None
+
+    from collections import defaultdict
+
+    by_date: dict[str, dict[str, dict]] = defaultdict(dict)
+    with open(HISTORY) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            day = d.get("scan_date", "")[:10]
+            if not day:
+                continue
+            tk = d.get("ticker", "").replace(".NS", "")
+            by_date[day][tk] = d  # later record on the same day wins
+
+    big_days = sorted(day for day, recs in by_date.items() if len(recs) >= min_records)
+    if len(big_days) < 2:
+        return None
+
+    prev_day, curr_day = big_days[-2], big_days[-1]
+    prev, curr = by_date[prev_day], by_date[curr_day]
+    # STRONG SELL=0 … STRONG BUY=4, so a rising rank == an upgrade
+    rank = {s: i for i, s in enumerate(reversed(SIGNAL_ORDER))}
+
+    rows = []
+    for tk, c in curr.items():
+        cs = c.get("signal")
+        cscore = c.get("score")
+        p = prev.get(tk)
+        if p is None:
+            rows.append({
+                "ticker": tk, "prev_signal": None, "curr_signal": cs,
+                "prev_score": None, "curr_score": cscore,
+                "score_delta": None, "rank_delta": None, "status": "New",
+            })
+            continue
+        ps, pscore = p.get("signal"), p.get("score")
+        rdelta = rank.get(cs, 2) - rank.get(ps, 2)
+        status = "Upgrade" if rdelta > 0 else "Downgrade" if rdelta < 0 else "Unchanged"
+        rows.append({
+            "ticker": tk, "prev_signal": ps, "curr_signal": cs,
+            "prev_score": pscore, "curr_score": cscore,
+            "score_delta": (cscore - pscore) if (cscore is not None and pscore is not None) else None,
+            "rank_delta": rdelta, "status": status,
+        })
+
+    return prev_day, curr_day, pd.DataFrame(rows)
+
+
 def fetch_ohlc(ticker: str, period: str = "6mo"):
     """Live OHLCV for the candlestick chart. Returns None if yfinance is unreachable."""
     sym = ticker if ticker.endswith(".NS") else f"{ticker}.NS"

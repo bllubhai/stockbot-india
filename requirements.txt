@@ -8,3 +8,7 @@ feedparser>=6.0.11
 colorama>=0.4.6
 pytz>=2024.1
 vaderSentiment>=3.3.2
+streamlit>=1.40        # local web dashboard (web/app.py)
+plotly>=5.24           # interactive charts in the web dashboard
+vosk>=0.3.45           # optional: offline speech recognition for voice.py
+sounddevice>=0.4.6     # optional: microphone capture for voice.py (TTS uses macOS `say`)

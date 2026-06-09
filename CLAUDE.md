@@ -36,6 +36,68 @@ stockbot              # Full NSE scan — all ~2,150 stocks (~35-40 min)
 stockbot-quick        # Top 100 from Nifty 500 (~8 min)
 ```
 
+### Web dashboard (optional, read-only)
+```bash
+python3 web_dashboard.py        # launches the Streamlit app in your browser
+# equivalently:  streamlit run web/app.py
+```
+A local, interactive view over the **latest** scan (`data/last_scan.json`) with four tabs:
+Market Pulse (KPIs, signal donut, score histogram, movers), Sectors (treemap, avg-score bars,
+signal heatmap), Explorer (filterable/sortable table + CSV export), and Deep Dive (factor radar,
+live candlestick, score-history line, chart-read, news, filings). Run a scan first so there's
+data. Code lives in `web/` (`app.py` UI, `data.py` loader). It never scans or trades.
+
+### Voice control (optional, offline)
+```bash
+python3 voice.py                 # start listening
+python3 voice.py --list-mics     # pick an input device, then pass --mic N
+python3 voice.py --once "scan"   # run one command from text, no mic (testing)
+```
+`voice.py` is a fully-offline voice assistant: speech recognition is **Vosk** (a ~40 MB model
+auto-downloads on first run to `data/vosk-model/`), microphone capture is **sounddevice**, and
+the spoken replies use macOS's built-in **`say`** (no API keys, no cloud). Spoken commands:
+"scan"/"run stockbot" → quick scan, "full scan" → `--all`, "summary"/"what's the latest" →
+speaks the last scan's summary, "open dashboard" → launches the web UI, "quit" → stop. Scans
+are fired via `main.py --no-prompt` (headless, no budget question). The intent matcher
+(`match_intent`) and `summarize_last_scan` are pure functions, unit-testable without a mic.
+First run triggers a macOS microphone-permission prompt — allow it. vosk/sounddevice are
+optional deps (in requirements.txt); the rest of StockBot runs without them.
+
+**Grammar-constrained recognition (important):** the listener runs Vosk in **grammar mode** —
+`KaldiRecognizer(model, rate, json.dumps(GRAMMAR))` — constraining output to the `GRAMMAR`
+phrase list plus `"[unk]"`. On the small offline model this is the difference between working
+and not: free recognition heard "hey stockbot" as "hey stop but" and "open dashboard" as "open
+dashwood"; grammar mode pins them to the right phrases and turns random speech into `[unk]`
+(ignored). **Every word in `GRAMMAR` must be in the model's lexicon** — the model has no token
+for "stockbot", so the wake word is the phrase **"hey stock bot"** (what it hears), and
+**"computer"** is included as a rock-solid alternate wake word. Verified end-to-end by
+synthesizing each phrase with `say`, recognizing it, and asserting `match_wake`/`match_intent`
+(see the closed-loop `say`→`afconvert`→`KaldiRecognizer` test pattern). If you swap in a larger
+Vosk model, you can drop grammar mode for free-form recognition.
+
+**Always-on wake word (`--wake`):** `python3 voice.py --wake` stays dormant until it hears
+"Hey StockBot" / "computer" (see `WAKE_PHRASES` / `match_wake`), then listens for one command
+for `--wake-timeout` seconds (default 8) before sleeping again. This gates the assistant so
+random speech can't trigger a scan when it runs all day.
+
+**Autostart at login (`scripts/voice_service.sh`):** installs a launchd LaunchAgent
+(`~/Library/LaunchAgents/com.stockbot.voice.plist`, label `com.stockbot.voice`) that runs
+`voice.py --wake` with `RunAtLoad`+`KeepAlive`. Subcommands: `install` (enable + start),
+`uninstall` (remove), `start`/`stop` (toggle without removing), `status`, `logs` (tails
+`data/voice.log`). The plist's Python + project paths are generated from the script's own
+location, so it's clone-portable. **Gotcha:** grant Microphone permission by running
+`python3 voice.py` manually once *before* `install` — a launchd background agent can't always
+raise the TCC mic prompt itself; if the agent gets no audio, approve the venv python under
+System Settings → Privacy & Security → Microphone.
+
+**"quit" actually stops the service:** because `KeepAlive` is true, a plain process exit would
+be respawned by launchd. So the plist sets `STOCKBOT_SERVICE=1`, and `dispatch("quit")` calls
+`_stop_service()` → `launchctl bootout gui/$UID/com.stockbot.voice`, which stops it without a
+respawn. Run by hand (no `STOCKBOT_SERVICE`), `_stop_service()` is a no-op and quit just exits.
+The plist stays installed, so a voice "quit" turns it off **until the next login** (RunAtLoad)
+or an explicit `voice_service.sh start`; use `voice_service.sh uninstall` to disable autostart
+entirely.
+
 These aliases are defined in `~/.zshrc`:
 ```bash
 alias stockbot="cd ~/Desktop/Projects/stockbot && source venv/bin/activate && python3 main.py --all"
@@ -627,7 +689,9 @@ pytz            — IST timezone for market status display
 - Results are always saved to `data/last_scan.json` after every scan
 - NSE Nifty 500 is cached for 24h in `data/nifty500.json`
 - Full NSE list is cached for 24h in `data/nse_all_stocks.json`
-- All output is terminal-only — no web UI, no database, no broker integration
+- The CLI scan output is terminal-only (Rich). An **optional local web dashboard** (`web/`,
+  Streamlit + Plotly) is a **read-only viewer** over `data/last_scan.json` +
+  `data/scan_history.jsonl` — it never scans, writes, or trades. No database, no broker integration.
 
 ---
 

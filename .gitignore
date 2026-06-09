@@ -14,6 +14,11 @@ venv/
 # Scheduled-scan logs
 logs/
 
+# Voice assistant: offline speech model (~68 MB, auto-downloads via voice.ensure_model)
+# and the runtime log
+data/vosk-model/
+data/voice.log
+
 # Regenerable runtime data & caches (auto re-fetched; TTL 6h/24h)
 data/last_scan.json
 data/news_cache.json

@@ -79,6 +79,56 @@ alias stockbot-quick="cd ~/Desktop/Projects/stockbot && source venv/bin/activate
 
 ---
 
+## Web dashboard (local, interactive)
+
+A read-only web view over your latest scan — charts, sectors, and a per-stock deep dive
+in the browser. It never scans or trades; run a scan first, then:
+
+```bash
+python3 web_dashboard.py        # opens http://localhost:8501
+```
+
+Four tabs: **Market Pulse** (KPIs, signal donut, score histogram, movers), **Sectors**
+(treemap, avg-score bars, signal heatmap), **Explorer** (filterable/sortable table + CSV
+export), and **Deep Dive** (factor radar, live candlestick, score history, chart-read,
+news, filings). A sidebar filters everything by sector, signal, confidence, or search.
+
+---
+
+## Voice control (hands-free, offline)
+
+Talk to StockBot and it talks back — fully offline (Vosk speech recognition + macOS `say`),
+no API keys. Say **"Hey StockBot"** (or **"computer"**), then a command:
+
+```bash
+python3 voice.py --wake          # listens; wake word + spoken replies
+```
+
+| Say (after waking) | Does |
+|---|---|
+| "scan the market" | quick scan + spoken summary |
+| "full scan" | full NSE scan |
+| "summary" / "what's the latest" | speaks the last scan's results |
+| "open dashboard" | launches the web dashboard |
+| "quit" | turns the assistant off |
+
+**Always-on at login** (macOS launchd service):
+```bash
+./scripts/voice_service.sh install     # start now + every login
+./scripts/voice_service.sh status      # 🟢 / ⚪
+./scripts/voice_service.sh stop        # pause   (start = resume)
+./scripts/voice_service.sh uninstall   # remove autostart
+```
+
+📄 **Full walkthrough:** [docs/VOICE_AND_DASHBOARD_GUIDE.md](docs/VOICE_AND_DASHBOARD_GUIDE.md)
+(also available as a [PDF](docs/StockBot-Voice-and-Dashboard-Guide.pdf)).
+
+> The voice features need the optional `streamlit`, `plotly`, `vosk`, and `sounddevice`
+> packages (all in `requirements.txt`). The offline speech model (~68 MB) auto-downloads
+> on first run. Voice control is macOS-only (uses the built-in `say` voice).
+
+---
+
 ## Self-calibration (the honest part)
 
 The signal thresholds and 7-factor weights were originally **hand-picked, never
@@ -192,12 +242,23 @@ D/E, sector, plus:
 ```
 stockbot/
 ├── main.py                    Entry point — all CLI modes
+├── web_dashboard.py           Launcher for the local web dashboard
+├── voice.py                   Offline voice assistant (Vosk + macOS `say`)
 ├── requirements.txt
 ├── setup.sh / setup.bat       One-time venv setup
 ├── watchlist_500.py           Static fallback list (~280 stocks, only used if NSE unreachable)
 ├── CLAUDE.md                  AI agent context file (read first if you're an LLM)
 ├── PHASE1_PLAN.md             Multi-phase progress and roadmap
 ├── README.md                  This file
+│
+├── docs/                      Web dashboard & voice guide (Markdown + PDF)
+│
+├── web/                       Local web dashboard (read-only view over the latest scan)
+│   ├── app.py                 Streamlit + Plotly UI (4 tabs)
+│   └── data.py                Loader over last_scan.json / scan_history.jsonl
+│
+├── scripts/
+│   └── voice_service.sh       Install/start/stop the always-on voice service (launchd)
 │
 ├── core/
 │   ├── analyzer.py            7-factor scoring engine + news sentiment

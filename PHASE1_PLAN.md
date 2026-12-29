@@ -1,3 +1,6 @@
+> **Old plan, kept as history.** StockBot was rebuilt in December 2026. How it works now is in
+> [CLAUDE.md](CLAUDE.md), and how to use it in [README.md](README.md).
+
 # StockBot — Progress & Roadmap
 
 Last updated: 2026-05-18

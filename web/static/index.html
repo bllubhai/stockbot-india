@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#10181a">
+  <title>StockBot</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anek+Latin:wdth,wght@75..125,300..800&amp;display=swap">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/js/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#page">Skip to the page</a>
+
+  <svg class="filters" width="0" height="0" aria-hidden="true">
+    <filter id="ink" x="-5%" y="-8%" width="110%" height="116%">
+      <feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="2" seed="4" result="grain"/>
+      <feColorMatrix in="grain" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 -3 2.75" result="worn"/>
+      <feComposite in="SourceGraphic" in2="worn" operator="in" result="print"/>
+      <feTurbulence type="fractalNoise" baseFrequency=".05" numOctaves="2" seed="9" result="wobble"/>
+      <feDisplacementMap in="print" in2="wobble" scale="1.6"/>
+    </filter>
+  </svg>
+
+  <header class="top">
+    <a class="brand" href="#/discover">StockBot</a>
+    <nav aria-label="Pages">
+      <a href="#/discover">Discover</a>
+      <a href="#/mine">My stocks <span class="count" data-count="mine" hidden></span></a>
+      <a href="#/new">New on NSE <span class="count" data-count="new" hidden></span></a>
+      <a href="#/scoreboard">Scoreboard</a>
+      <a href="#/plan">Money plan</a>
+      <a href="#/all">All stocks</a>
+    </nav>
+    <div class="fresh" id="fresh"></div>
+  </header>
+  <div class="updating" id="updating" hidden></div>
+
+  <main id="page" tabindex="-1"></main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <dialog class="sheet" id="sheet" aria-labelledby="sheet-title"></dialog>
+  <noscript>StockBot needs JavaScript. Turn it on in your browser and load this page again.</noscript>
+</body>
+</html>

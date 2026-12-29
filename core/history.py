@@ -1,279 +1,181 @@
 """
-StockBot India — Scan History Layer
-====================================
-Persistent record of every scan's results, enabling cross-run context.
+The old scans (April to September 2026), read only, and what today's BUY rule
+would have said about them.
 
-Architectural rule: history ENRICHES results, it never INFLUENCES scoring.
-Today's score is a deterministic function of today's data only. History is
-attached AFTER scoring as an interpretation layer (trend, consecutive
-signal count, backtest accuracy, etc).
+``data/scan_history.jsonl`` cannot be made again: it is what the first StockBot
+wrote down about 2,000 companies on a dozen days. Nothing writes to it any more.
+New calls are kept by ``core/track.py``.
 
-Storage: data/scan_history.jsonl  (JSON Lines, append-only)
-Schema:
-    {
-      "schema_version": 2,
-      "scan_date": "2026-05-01T15:30:00",
-      "ticker":  "RELIANCE.NS",
-      "signal":  "BUY",
-      "score":   24.3,
-      "confidence": 85,
-      "price":   2845.50,
-      "factor_scores": {"Fund": 35, "Comp": 28, "Macro": 15,
-                        "Sent": 45, "FinH": 30, "Val": 28, "Fut": 25}
-    }
-
-Bump SCHEMA_VERSION when factor field counts change. v2 adds FCF
-(Fundamentals 3→4 fields) and EV/EBITDA (Valuation 3→4 fields); total
-tracked fields 19→21 (banks/NBFCs stay at 19 — both N/A). Backtests can
-choose same-schema-only or accept cross-schema noise.
+The scores in it come from the old formula, where a missing number earned 0
+points, so they are only good for comparing companies *within the same scan*.
 """
 
 from __future__ import annotations
 
-import json
-import os
-from datetime import datetime, timedelta
-from typing import Iterable
+import numpy as np
+import pandas as pd
 
-SCHEMA_VERSION = 2
+from core import paths, rules
 
-# Map full factor names (from analyzer.py) to short keys (saved in history)
-_FACTOR_KEY_MAP = {
-    "Fundamentals":     "Fund",
-    "Competitive":      "Comp",
-    "Macro":            "Macro",
-    "Sentiment/Tech":   "Sent",
-    "Financial Health": "FinH",
-    "Valuation":        "Val",
-    "Future Potential": "Fut",
+FACTORS = ["Fund", "Comp", "Macro", "Sent", "FinH", "Val", "Fut"]
+COLUMNS = ["scan_date", "scanned_at", "scan_size", "symbol", "signal", "score",
+           "confidence", "price", *FACTORS, "bad", "problem"]
+
+# Scans that must not be used to judge anything, and why.
+_BAD = {
+    "2026-07-09": "most of its chart scores are wrong, probably because the newest price was missing",
 }
+_MOST_POINTS = {"Fund": 70, "FinH": 50}    # the best a company could score in the old formula
+_LOOKED_UP_BY_HAND = 100                   # smaller "scans" are single companies someone typed in
+_WHOLE_MARKET = 1000                       # fewer stocks than this cannot be ranked like the market
+_LENDERS = ("lender", "insurer")
+_MARKET_CLOSE = pd.Timedelta(hours=15, minutes=30)
 
 
-class HistoryStore:
-    """In-memory cache of scan_history.jsonl, indexed by ticker."""
+def old_scans() -> pd.DataFrame:
+    """Every saved row, oldest first. Empty, with the same columns, if there is no file.
 
-    def __init__(self, history_path: str):
-        self.history_path = history_path
-        # ticker -> list of past records, oldest first
-        self._index: dict[str, list[dict]] = {}
-        self._load()
+    ``scanned_at`` is the Indian time the scan finished and ``scan_size`` how many
+    stocks it covered. ``bad`` marks a scan that must not be used, ``problem`` says why.
+    """
+    rows = [r for r in paths.read_jsonl(paths.data("scan_history.jsonl"))
+            if r.get("ticker") and r.get("scan_date")]
+    if not rows:
+        return pd.DataFrame(columns=COLUMNS)
 
-    # ── Load ──────────────────────────────────────────────────────────────
-    def _load(self) -> None:
-        if not os.path.exists(self.history_path):
-            return
-        try:
-            with open(self.history_path, "r") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue  # skip corrupt lines silently
-                    t = rec.get("ticker")
-                    if not t:
-                        continue
-                    self._index.setdefault(t, []).append(rec)
-        except OSError:
-            # File unreadable — treat as empty history, don't crash the scan
-            self._index = {}
+    points = [r.get("factor_scores") or {} for r in rows]
+    df = pd.DataFrame({
+        "scan_date": [r["scan_date"][:10] for r in rows],
+        "scanned_at": [r["scan_date"] for r in rows],
+        "symbol": [paths.bare(r["ticker"]) for r in rows],
+        "signal": [r.get("signal") for r in rows],
+        **{key: pd.to_numeric(pd.Series([r.get(key) for r in rows]), errors="coerce")
+           for key in ("score", "confidence", "price")},
+        **{key: pd.to_numeric(pd.Series([p.get(key) for p in points]), errors="coerce")
+           for key in FACTORS},
+    })
+    # The old scan wrote 0 when it had no price at all.
+    df["price"] = df["price"].where(df["price"] > 0)
+    df["scan_size"] = df.groupby("scanned_at")["symbol"].transform("nunique")
+    df["problem"] = df["scan_date"].map(_BAD)
+    df["bad"] = df["problem"].notna()
+    return df[COLUMNS].sort_values("scanned_at", kind="stable", ignore_index=True)
 
-        # Records inside each list assumed chronological (we always append).
-        # Sort defensively in case file was hand-edited.
-        for recs in self._index.values():
-            recs.sort(key=lambda r: r.get("scan_date", ""))
 
-    # ── Enrich ────────────────────────────────────────────────────────────
-    def enrich(self, result: dict) -> dict:
-        """Attach a `history` block to a single scan result.
+# ── today's rule on the old scans ────────────────────────────────────────────
+def verdicts(closes: pd.DataFrame) -> dict:
+    """What today's rule would have said after each old scan, as far as the saved
+    scores allow. ``closes`` are split-adjusted closing prices of every stock.
 
-        Mutates and returns `result`. Safe to call when the ticker has no
-        history — fields default to neutral values. Never raises on a
-        ticker-level failure; an enrichment problem must not break a scan.
-        """
-        if "error" in result:
-            return result
-
-        ticker = result.get("ticker")
-        past = self._index.get(ticker, [])
-
-        if not past:
-            result["history"] = {
-                "trend":              "→",
-                "score_delta":        None,
-                "confidence_delta":   None,
-                "price_change_pct":   None,
-                "consecutive_signal": 1,        # this scan is the first occurrence
-                "first_seen":         None,
-                "scans_recorded":     0,
-            }
-            return result
-
-        last = past[-1]
-        signal = result.get("signal")
-        score  = float(result.get("score", 0) or 0)
-        conf   = int(result.get("confidence", 0) or 0)
-        price  = float(result.get("current_price", 0) or 0)
-
-        score_delta = score - float(last.get("score", 0) or 0)
-        conf_delta  = conf  - int(last.get("confidence", 0) or 0)
-        last_price  = float(last.get("price", 0) or 0)
-        price_pct   = ((price - last_price) / last_price * 100) if last_price else None
-
-        # Trend over last 3 scans (including today's): require a clean monotone
-        recent_scores = [float(r.get("score", 0) or 0) for r in past[-2:]] + [score]
-        if len(recent_scores) >= 3 and all(b > a for a, b in zip(recent_scores, recent_scores[1:])):
-            trend = "↑"
-        elif len(recent_scores) >= 3 and all(b < a for a, b in zip(recent_scores, recent_scores[1:])):
-            trend = "↓"
-        elif score_delta > 1:
-            trend = "↑"
-        elif score_delta < -1:
-            trend = "↓"
+    Each scan is judged only on its own scores and on prices known when it finished.
+    Returns ``made`` (a table shaped like ``track.calls()``), ``left_out`` (scans that
+    cannot be used, with the reason), ``differences`` (plain sentences: where this falls
+    short of the real rule) and ``facts_known`` (share of the stocks whose company facts
+    are on this computer; the others are sorted into banks and lenders by their name).
+    """
+    from core import universe
+    scans = old_scans()
+    scans = scans[scans["scan_size"] >= _LOOKED_UP_BY_HAND]
+    names = {s: universe.resolve(s) for s in scans["symbol"].unique()}
+    scans = scans.assign(now=scans["symbol"].map(names))
+    kinds, with_facts = _kinds(sorted(set(names.values())))
+    made, left_out, sessions_at_last = [], [], None
+    for scanned_at, scan in scans.groupby("scanned_at"):
+        known = closes[closes.index + _MARKET_CLOSE <= pd.Timestamp(scanned_at)]
+        why = _unusable(scan, len(known), sessions_at_last)
+        if why:
+            left_out.append({"scan_date": scan["scan_date"].iloc[0], "why": why})
         else:
-            trend = "→"
+            made.append(_judge(scan, known, kinds))
+            sessions_at_last = len(known)
+    made = pd.concat(made, ignore_index=True) if made else pd.DataFrame()
+    facts_known = float(made["symbol"].map(names).isin(with_facts).mean()) if len(made) else 0.0
+    return {"made": made, "left_out": left_out, "facts_known": facts_known,
+            "differences": _differences(sessions_at_last, facts_known) if len(made) else []}
 
-        # Consecutive same-signal count, walking backwards through past + today
-        consecutive = 1
-        for prev in reversed(past):
-            if prev.get("signal") == signal:
-                consecutive += 1
-            else:
-                break
 
-        # First-seen-as-BUY date (only meaningful for BUYs)
-        first_seen = None
-        if signal in ("BUY", "STRONG BUY"):
-            for prev in past:
-                if prev.get("signal") in ("BUY", "STRONG BUY"):
-                    first_seen = prev.get("scan_date", "")[:10]  # YYYY-MM-DD
-                    break
+def _unusable(scan: pd.DataFrame, sessions_before: int, sessions_at_last: int | None) -> str | None:
+    """Why a scan cannot be used, or None. ``sessions_at_last`` is how many trading days
+    of prices the last used scan had: two scans of the same week are kept apart here
+    just as ``track.log()`` keeps them apart in the real record."""
+    if scan["bad"].iloc[0]:
+        return scan["problem"].iloc[0]
+    if scan["scan_size"].iloc[0] < _WHOLE_MARKET:
+        return f"it covered only {scan['scan_size'].iloc[0]} stocks"
+    if sessions_before < rules.section("buy")["min_sessions"]:
+        return "there are not enough prices before it to work out the trend"
+    if sessions_at_last is not None:
+        gap = sessions_before - sessions_at_last
+        if gap < rules.section("track")["snapshot_every_sessions"]:
+            return f"it came only {gap} trading days after the scan before it, so it would count the same days twice"
+    return None
 
-        result["history"] = {
-            "trend":              trend,
-            "score_delta":        round(score_delta, 1),
-            "confidence_delta":   conf_delta,
-            "price_change_pct":   round(price_pct, 2) if price_pct is not None else None,
-            "consecutive_signal": consecutive,
-            "first_seen":         first_seen,
-            "scans_recorded":     len(past),
-        }
-        return result
 
-    # ── Append ────────────────────────────────────────────────────────────
-    def append_all(self, results: Iterable[dict], scan_date: datetime | None = None) -> int:
-        """Append today's scan results to the history file.
+def _kinds(symbols: list[str]) -> tuple[dict[str, str], set[str]]:
+    """Bank, lender, insurer or ordinary company, and the stocks whose facts say so. That
+    hardly ever changes, so using what is known today gives the old scans no unfair advantage.
+    Where a fact is missing, the name and industry on NSE's list decide."""
+    from core import factors, fundamentals, universe
+    facts = {s: f["fields"] for s, f in fundamentals.get_many(symbols).items() if f and f.get("fields")}
+    kinds = {}
+    for symbol in symbols:
+        listed = universe.get(symbol) or {}
+        known = {key: value for key, value in facts.get(symbol, {}).items() if value is not None}
+        kinds[symbol] = factors.kind({"name": listed.get("name"), "sector": listed.get("industry"), **known})
+    return kinds, set(facts)
 
-        Skips records with an `error` key. Returns the number of records written.
-        Updates the in-memory index too, so a long-lived store stays consistent.
-        """
-        scan_date = scan_date or datetime.now()
-        scan_iso  = scan_date.isoformat(timespec="seconds")
 
-        rows: list[dict] = []
-        for r in results:
-            if "error" in r or not r.get("ticker"):
-                continue
+def _judge(scan: pd.DataFrame, known: pd.DataFrame, kinds: dict[str, str]) -> pd.DataFrame:
+    """The BUY and "be careful" rules for one scan. ``known`` holds no later prices.
 
-            factor_scores = {}
-            for full_name, fdata in (r.get("factors") or {}).items():
-                short = _FACTOR_KEY_MAP.get(full_name, full_name)
-                factor_scores[short] = round(float(fdata.get("score", 0) or 0), 1)
+    Ranks and limits work as in ``core/decide.py``; a test holds the two together.
+    """
+    from core import decide
+    rule = rules.section("buy")
+    scan = scan.drop_duplicates("now", keep="last").set_index("now")
+    scan = scan[scan.index.isin(known.columns)]
+    known = known[list(scan.index)]
+    trend = decide.trend_inputs(known).reindex(scan.index)
+    enough = ((scan["confidence"] >= rule["min_completeness"]) & (trend["sessions"] >= rule["min_sessions"])
+              & (trend["vol"] > 0) & trend["ret_6m"].notna())
+    scan, trend, known = scan[enough], trend[enough], known.loc[:, enough]
 
-            rows.append({
-                "schema_version": SCHEMA_VERSION,
-                "scan_date":      scan_iso,
-                "ticker":         r["ticker"],
-                "signal":         r.get("signal"),
-                "score":          round(float(r.get("score", 0) or 0), 1),
-                "confidence":     int(r.get("confidence", 0) or 0),
-                "price":          round(float(r.get("current_price", 0) or 0), 2),
-                "factor_scores":  factor_scores,
-            })
+    kind = pd.Series([kinds[s] for s in scan.index], index=scan.index)
+    peers = kind.where(kind.isin(("bank", *_LENDERS)), "company")
+    points = sum(scan[key] / most for key, most in _MOST_POINTS.items())
+    company, price = _rank(points, peers), _rank(scan["Val"], peers)
+    # The 12-month half is blank, and so left out, for a stock with less than a year of prices.
+    rising = pd.concat([_rank(trend[key] / trend["vol"]) for key in ("ret_6m", "ret_12m")], axis=1).mean(axis=1)
+    rank = _rank((company + price + rising) / 3)
+    company, price, rising, rank = (r.round(1) for r in (company, price, rising, rank))
 
-        if not rows:
-            return 0
+    traded = known.iloc[-126:].notna()
+    can_buy = traded.iloc[-1] & (traded.sum() >= rule["min_traded_of_126"]) & ~kind.isin(_LENDERS)
+    buy = (can_buy & (rank >= rule["min_rank"]) & (company >= rule["min_company"])
+           & (price >= rule["min_price"]) & (rising >= rule["min_trend"]))
+    return pd.DataFrame({
+        "price_date": f"{known.index[-1]:%Y-%m-%d}", "called_at": scan["scanned_at"], "symbol": scan["symbol"],
+        "verdict": np.where(buy, "BUY", "DON'T BUY"),
+        "careful": company <= rules.section("careful")["company_at_or_below"],
+        "rank": rank, "company_rank": company, "price_rank": price, "trend_rank": rising, "price": scan["price"],
+    })
 
-        os.makedirs(os.path.dirname(self.history_path), exist_ok=True)
-        with open(self.history_path, "a") as f:
-            for row in rows:
-                f.write(json.dumps(row) + "\n")
 
-        for row in rows:
-            self._index.setdefault(row["ticker"], []).append(row)
+def _rank(values: pd.Series, groups: pd.Series | None = None) -> pd.Series:
+    """How many of 100 each value beats, within its group. Equal values count as half beaten."""
+    values = values.round(6)
+    grouped = values.groupby(pd.Series("all", index=values.index) if groups is None else groups)
+    return (grouped.rank() - 0.5) / grouped.transform("count") * 100
 
-        return len(rows)
 
-    # ── Backtest ──────────────────────────────────────────────────────────
-    def backtest(self, results: Iterable[dict], days_back: int = 30) -> dict:
-        """Compare BUYs issued ~N days ago against today's prices.
-
-        `results` is today's scan output (we use it to look up current prices).
-        Returns a stats dict; empty dict if there's no history reaching back
-        that far.
-        """
-        cutoff_target = datetime.now() - timedelta(days=days_back)
-        # Allow ±3 days tolerance — scans aren't guaranteed daily
-        window_start  = cutoff_target - timedelta(days=3)
-        window_end    = cutoff_target + timedelta(days=3)
-
-        current_prices: dict[str, float] = {}
-        for r in results:
-            if "error" in r:
-                continue
-            t = r.get("ticker")
-            p = r.get("current_price")
-            if t and p:
-                current_prices[t] = float(p)
-
-        evaluated = 0
-        winners   = 0
-        total_return = 0.0
-        examples: list[dict] = []
-
-        for ticker, past in self._index.items():
-            if ticker not in current_prices:
-                continue
-            old_buy = None
-            for rec in past:
-                try:
-                    rec_dt = datetime.fromisoformat(rec.get("scan_date", ""))
-                except ValueError:
-                    continue
-                if window_start <= rec_dt <= window_end and rec.get("signal") in ("BUY", "STRONG BUY"):
-                    old_buy = rec
-                    break
-            if not old_buy:
-                continue
-
-            old_price = float(old_buy.get("price", 0) or 0)
-            if old_price <= 0:
-                continue
-            new_price = current_prices[ticker]
-            ret_pct   = (new_price - old_price) / old_price * 100
-
-            evaluated += 1
-            total_return += ret_pct
-            if ret_pct > 0:
-                winners += 1
-            examples.append({
-                "ticker":    ticker,
-                "old_price": old_price,
-                "new_price": new_price,
-                "return":    round(ret_pct, 2),
-            })
-
-        if evaluated == 0:
-            return {}
-
-        return {
-            "days_back":     days_back,
-            "evaluated":     evaluated,
-            "winners":       winners,
-            "win_rate":      round(winners / evaluated * 100, 1),
-            "avg_return":    round(total_return / evaluated, 2),
-            "best":          max(examples, key=lambda e: e["return"]),
-            "worst":         min(examples, key=lambda e: e["return"]),
-        }
+def _differences(sessions_before: int, facts_known: float) -> list[str]:
+    out = ["Missing numbers earned 0 points in the old scans. That cannot be undone, so the company and "
+           "price scores are rougher than today's.",
+           "NSE's watch lists, pledged shares, banks' bad loans and past yearly losses were not saved then, so "
+           "those checks are skipped."]
+    if sessions_before < 252:
+        out.append("There is less than a year of prices before each scan, so only the 6-month trend is used.")
+    if facts_known < 0.95:
+        out.append(f"For {1 - facts_known:.0%} of the stocks the company facts are not loaded yet, so whether they "
+                   "are a bank, lender or insurer is judged by their name.")
+    return out

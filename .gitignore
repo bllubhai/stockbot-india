@@ -11,21 +11,19 @@ venv/
 .Rhistory
 .claude/
 
-# Scheduled-scan logs
-logs/
+# What you own, plan and decide. Private: never goes to git.
+data/private/
 
-# Voice assistant: offline speech model (~68 MB, auto-downloads via voice.ensure_model)
-# and the runtime log
-data/vosk-model/
-data/voice.log
+# Every call StockBot has made. Kept on this computer only.
+data/track/
 
-# Regenerable runtime data & caches (auto re-fetched; TTL 6h/24h)
+# Downloaded market data and the scan that is running now
+data/market/
+data/run/
+data/universe.json
+
+# The newest answers
 data/last_scan.json
-data/news_cache.json
-data/screener_cache.json
-data/nifty500.json
-data/nse_all_stocks.json
-data/announcements_cache.json
 
-# data/scan_history.jsonl is intentionally kept — it's the accumulated
-# forward-return dataset that validate_thresholds.py / refit_weights.py use.
+# data/scan_history.jsonl is kept on purpose: the record of the old scans (May to
+# September 2026), which the scoreboard replays.

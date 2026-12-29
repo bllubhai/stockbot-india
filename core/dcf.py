@@ -1,111 +1,47 @@
 """
-Own-derived target prices via a 2-stage discounted-cash-flow model (Phase 2).
-================================================================================
+A rough estimate of what a share is worth, from the cash the business makes.
 
-`score_future` leans on yfinance's `targetMeanPrice` (the analyst consensus).
-That field is missing for most small/mid-caps with no analyst coverage — exactly
-the stocks where an independent estimate is most useful. This module derives a
-fair value per share from fundamentals we already have, so those stocks get a
-forward-looking input instead of a blank.
-
-**Model — 2-stage FCF DCF:**
-  Stage 1 : grow current free cash flow for 5 years at `g1`
-            (= earnings/revenue growth, clamped to a sane 3–15%).
-  Stage 2 : Gordon terminal value at `g_term` = 4%.
-  Discount: r = 7% risk-free + beta × 5% equity premium, clamped 10–16%
-            (Indian-market assumptions).
-  Equity  : enterprise value − total debt + total cash.
-  Fair    : equity value ÷ shares outstanding.
-
-**Where it's wired in (`analyzer.get_stock_data`):** mirrors the Screener
-fallback — DCF only fills `targetMeanPrice` when yfinance returned None for it,
-and never overwrites a real analyst number. The raw estimate is also attached to
-the result as a `dcf` block so the UI can label it honestly as a *model* value,
-not an analyst consensus.
-
-**Deliberately returns None (DCF doesn't apply / can't be trusted):**
-  - Negative or missing free cash flow (most banks/NBFCs, loss-makers).
-  - Missing shares outstanding.
-  - Implied equity value ≤ 0.
-
-Pure function, no network, no shared state — safe under the parallel scan.
+A business is worth the cash it will hand over in future years. A rupee next year is
+worth less than a rupee today, so each year counts for a bit less ("discounted cash
+flow"). The answer swings a lot with small changes in the guesses below, so it is only
+ever shown beside a verdict, never used in one, and it is not given at all when the
+figures cannot carry it.
 """
 
 from __future__ import annotations
 
-# Indian-market assumptions. Tunable in one place.
-_RISK_FREE       = 0.07    # ~10y G-Sec
-_EQUITY_PREMIUM  = 0.05
-_R_MIN, _R_MAX   = 0.10, 0.16
-_G1_MIN, _G1_MAX = 0.03, 0.15
-_G_TERMINAL      = 0.04
-_STAGE1_YEARS    = 5
-_DEFAULT_GROWTH  = 0.08
-_DEFAULT_BETA    = 1.0
+# Careful starting guesses, not measured facts.
+_YEARS = 5                                 # years of growth looked at
+_GROWTH = (0.0, 0.12)                      # yearly growth believed for those years
+_LATER_GROWTH = 0.04                       # and for ever after, below the growth of the economy
+_BELIEVABLE = (0.5, 2.5)                   # answers outside this many times the price say nothing
+_ONE_OFF = 2.0                             # cash of more than twice the profit will not come every year
+
+# What an owner should earn a year to make the risk worth it: more in a smaller company.
+# Yahoo's own risk figure (beta) is close to 0 for most Indian stocks, so it is not used.
+_WANTED = ((20_000, 0.12), (5_000, 0.13), (500, 0.14), (0, 0.15))     # size in ₹ crore
 
 
-def _num(info: dict, key: str):
-    v = info.get(key)
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
+def fair_value(fields: dict) -> dict | None:
+    """``{"fair_value": rupees a share, "growth", "discount_rate"}``, or None whenever the
+    estimate can't be trusted: a bank or insurer, no spare cash, a figure missing, a year
+    that was not normal, or an answer too far from the price to be believed."""
+    needed = [fields.get(k) for k in ("free_cash_flow", "total_debt", "total_cash", "shares", "price", "eps")]
+    if fields.get("sector") == "Financial Services" or any(v is None for v in needed):
         return None
-    return f if f == f else None  # drop NaN
-
-
-def dcf_fair_value(info: dict) -> dict | None:
-    """Return {fair_value, discount_rate, growth, beta} or None if not applicable."""
-    fcf    = _num(info, "freeCashflow")
-    shares = _num(info, "sharesOutstanding")
-    if fcf is None or shares is None or fcf <= 0 or shares <= 0:
+    cash_a_year, debt, cash, shares, price, eps = needed
+    if min(cash_a_year, shares, price, eps) <= 0 or cash_a_year > _ONE_OFF * eps * shares:
         return None
-
-    growth = _num(info, "earningsGrowth")
-    if growth is None:
-        growth = _num(info, "revenueGrowth")
-    if growth is None:
-        growth = _DEFAULT_GROWTH
-    g1 = max(_G1_MIN, min(growth, _G1_MAX))
-
-    beta = _num(info, "beta") or _DEFAULT_BETA
-    beta = max(0.5, min(beta, 2.0))
-    r = max(_R_MIN, min(_RISK_FREE + beta * _EQUITY_PREMIUM, _R_MAX))
-
-    cash = _num(info, "totalCash") or 0.0
-    debt = _num(info, "totalDebt") or 0.0
-
-    # Stage 1: PV of 5 years of growing FCF
-    pv = 0.0
-    f  = fcf
-    for t in range(1, _STAGE1_YEARS + 1):
-        f *= (1 + g1)
-        pv += f / (1 + r) ** t
-
-    # Stage 2: PV of Gordon terminal value (r > g_term guaranteed by clamps)
-    terminal = f * (1 + _G_TERMINAL) / (r - _G_TERMINAL)
-    pv += terminal / (1 + r) ** _STAGE1_YEARS
-
-    equity_value = pv - debt + cash
-    if equity_value <= 0:
+    # The slower of the two: profit can't outgrow sales for ever, nor the other way round.
+    grew = [g for g in (fields.get("revenue_growth"), fields.get("earnings_growth")) if g is not None]
+    if not grew:
         return None
+    growth = max(_GROWTH[0], min(_GROWTH[1], *grew))
+    wanted = next(rate for size, rate in _WANTED if shares * price / 1e7 >= size)
 
-    fair = equity_value / shares
-    return {
-        "fair_value":    round(fair, 2),
-        "discount_rate": round(r, 3),
-        "growth":        round(g1, 3),
-        "beta":          round(beta, 2),
-    }
-
-
-if __name__ == "__main__":
-    # Sanity check with a synthetic large-cap-ish profile.
-    demo = {
-        "freeCashflow":       8.0e10,    # ₹8,000 cr FCF
-        "sharesOutstanding":  6.0e9,
-        "earningsGrowth":     0.12,
-        "beta":               1.1,
-        "totalCash":          3.0e11,
-        "totalDebt":          1.5e11,
-    }
-    print(dcf_fair_value(demo))
+    each_year = [cash_a_year * ((1 + growth) / (1 + wanted)) ** n for n in range(1, _YEARS + 1)]
+    after = each_year[-1] * (1 + _LATER_GROWTH) / (wanted - _LATER_GROWTH)
+    worth = (sum(each_year) + after - debt + cash) / shares
+    if not _BELIEVABLE[0] * price <= worth <= _BELIEVABLE[1] * price:
+        return None
+    return {"fair_value": round(worth, 2), "growth": round(growth, 3), "discount_rate": wanted}

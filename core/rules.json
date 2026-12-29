@@ -1,0 +1,42 @@
+{
+  "name": "buy-v3",
+  "frozen_on": "2026-12-27",
+  "note": "Written down before any new result was seen, so the record it earns is fair. If a number here changes, change the name too: a changed rule starts its record again from zero.",
+  "buy": {
+    "min_rank": 95,
+    "min_company": 40,
+    "min_price": 25,
+    "min_trend": 40,
+    "min_completeness": 60,
+    "max_facts_age_days": 45,
+    "min_sessions": 126,
+    "min_traded_of_126": 100,
+    "years_looked_at": 4,
+    "max_loss_years": 1,
+    "max_cash_burn_years": 1,
+    "max_pledged_pct": 50
+  },
+  "careful": {"company_at_or_below": 20},
+  "sell": {
+    "scan_gap_days": 7,
+    "weaker_company": 20,
+    "broken_company": 40,
+    "broken_sessions_below_200dma": 60,
+    "big_loss_pct": 35,
+    "watch_sessions_below_200dma": 20,
+    "watch_loss_pct": 20,
+    "watch_pledged_pct": 25,
+    "watch_pledge_rise": 10,
+    "watch_weight_pct": 20,
+    "tax_wait_days": 45
+  },
+  "track": {
+    "horizons": [20, 40, 60],
+    "round_trip_cost_pct": 0.5,
+    "periods_to_prove": 12,
+    "periods_to_fail": 6,
+    "snapshot_every_sessions": 5
+  },
+  "size_cr": {"Big": 20000, "Medium": 5000, "Small": 500, "Tiny": 0},
+  "selling_cr_a_day": {"Easy": 5, "OK": 0.5, "Hard": 0}
+}

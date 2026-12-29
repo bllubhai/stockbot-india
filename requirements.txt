@@ -1,14 +1,11 @@
-yfinance>=1.0.0
-pandas>=2.1.4
-numpy>=1.26.2
-requests>=2.31.0
-beautifulsoup4>=4.12.2
-rich>=13.7.0
-feedparser>=6.0.11
-colorama>=0.4.6
-pytz>=2024.1
-vaderSentiment>=3.3.2
-streamlit>=1.40        # local web dashboard (web/app.py)
-plotly>=5.24           # interactive charts in the web dashboard
-vosk>=0.3.45           # optional: offline speech recognition for voice.py
-sounddevice>=0.4.6     # optional: microphone capture for voice.py (TTS uses macOS `say`)
+# Everything StockBot needs. In brackets: the version it was tested with.
+yfinance>=1.4,<2           # company facts from Yahoo (1.4.1)
+pandas>=3.0,<4             # tables of prices (3.0.3)
+numpy>=2.0,<3              # (2.4.6)
+pyarrow>=17                # the saved price files (24.0.0)
+requests>=2.32,<3          # downloads (2.34.2)
+beautifulsoup4>=4.12,<5    # reads Screener.in's pages (4.15.0)
+feedparser>=6.0.11,<7      # reads news feeds (6.0.12)
+vaderSentiment>=3.3.2,<4   # is a headline good or bad news (3.3.2)
+rich>=13.7,<16             # the Terminal screens (15.0.0)
+tzdata; platform_system == "Windows"   # Indian time on Windows

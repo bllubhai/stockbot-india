@@ -1,86 +1,64 @@
-# StockBot India — Command Cheat-Sheet
+# StockBot commands
 
-Every command, grouped by what you're trying to do.
+On **Windows** use `python` instead of `python3`, and `venv\Scripts\activate` instead of
+`source venv/bin/activate`.
 
-> **macOS / Linux** is shown below. On **Windows**: use `python` instead of `python3`,
-> and activate the environment with `venv\Scripts\activate` instead of `source venv/bin/activate`.
-
----
-
-## 1 · One-time setup
+## Every day
 
 | Command | What it does |
 |---|---|
-| `git clone https://github.com/bllubhai/stockbot-india.git` | Download the project to your computer |
-| `cd stockbot-india` | Go into the project folder |
-| `bash setup.sh` | Create the environment & install all dependencies *(run once)* |
+| `stockbot` | Update, show the best picks, open the page |
+| `Ctrl + C` | Stop. During an update it keeps everything it has read |
 
-## 2 · Start a session (every time)
+## Without the shortcut
 
-| Command | What it does |
-|---|---|
-| `cd ~/Desktop/Projects/stockbot` | Open the project folder |
-| `source venv/bin/activate` | Switch on the project's Python environment |
-| `deactivate` | Exit the environment when you're done |
-
-## 3 · Scan the market
-
-| Command | What it does | Time |
-|---|---|---|
-| `python3 main.py` | **Nifty 500** — the main 500 stocks | ~6 min |
-| `python3 main.py --all` | **Full market** — all ~2,150 NSE stocks | ~25 min |
-| `python3 main.py --top 100` | Just the first 100 stocks — quick look | ~1 min |
-| `python3 main.py --top 200` | First 200 stocks | ~2 min |
-| `python3 main.py --ticker RELIANCE` | Deep dive on **one stock** (swap in any symbol) | ~10 sec |
-
-## 4 · Scan options
+First: `cd ~/Desktop/Projects/stockbot` and `source venv/bin/activate`.
 
 | Command | What it does |
 |---|---|
-| `python3 main.py --workers 4` | Fewer parallel workers — gentler if you hit rate limits |
-| `python3 main.py --workers 16` | More workers — faster on a strong connection |
-| `python3 main.py --all --workers 4` | Combine any options — full scan, 4 workers |
-| `python3 main.py --no-prompt` | Headless — scan & save, skip the budget question |
+| `python3 main.py` | Update if there are newer prices, show the picks, open the page |
+| `python3 main.py --top 10` | Show 10 picks instead of 5 |
+| `python3 main.py --no-page` | The same, without opening the page |
+| `python3 main.py --no-prompt` | Update and print only, no questions |
 
-## 5 · Shortcuts (aliases)
-
-| Command | What it does |
-|---|---|
-| `stockbot` | One word = full market scan (does setup + activate + `--all`) |
-| `stockbot-quick` | One word = quick top-100 scan |
-
-## 6 · Does it actually work? (back-testing)
+## One stock
 
 | Command | What it does |
 |---|---|
-| `python3 validate_thresholds.py` | Checks whether higher-scored stocks actually beat the market |
-| `python3 refit_weights.py` | Measures which factors carry real predictive edge |
-| `python3 refit_weights.py --min-days 21` | Same, but require a 21-day forward window |
+| `python3 main.py --ticker TCS` | BUY or DON'T BUY for one company, with the reasons |
+| `python3 main.py --ticker "tata motors"` | A company name works too |
+| `python3 main.py --terminal` | Discover in Terminal: `B` buy, `S` save, `N` next, `Q` quit |
 
-## 7 · Automate a weekly scan
-
-| Command | What it does |
-|---|---|
-| `bash scripts/install_scheduler.sh` | Run the scan automatically every Sunday (builds back-test data) |
-| `launchctl start com.stockbot.weeklyscan` | Trigger the scheduled scan right now (test it) |
-| `bash scripts/install_scheduler.sh --uninstall` | Turn the weekly automation off |
-
-## 8 · Publish / update on GitHub
+## Your stocks
 
 | Command | What it does |
 |---|---|
-| `git add -A && git commit -m "what changed"` | Save your changes as a version |
-| `git push` | Upload those changes to GitHub |
-| `git status` | See what you've changed since the last save |
+| `python3 main.py --mine` | Your stocks with KEEP, WATCH or SELL |
+| `python3 main.py --buy TCS --qty 5 --price 2900` | Write down a purchase. Add `--date 2026-12-24` for another day |
+| `python3 main.py --sold TCS --qty 5 --price 3100` | Write down a sale |
+| `python3 main.py --new` | Companies that joined NSE recently |
 
-## 9 · Handy
+These only write things down. You buy and sell in your broker's app.
+
+## Does the rule work?
 
 | Command | What it does |
 |---|---|
-| *(type)* `50000` | At `Enter your investment budget (₹):` type any amount for an allocation |
-| `Ctrl + C` | Stop a scan early at any time |
-| `open ~/Desktop/Projects/Advertisement.pdf` | Open a file from the terminal |
+| `python3 -m core.track` | The record of every answer so far, and a practice run on the old scans |
 
----
+## Setup and tests
 
-> Educational / research tool — **not** investment advice. Always do your own research.
+| Command | What it does |
+|---|---|
+| `bash setup.sh` | First-time setup (Windows: `setup.bat`) |
+| `python3 -m unittest discover -s tests -t .` | Run the tests |
+
+## Saving your changes with git
+
+| Command | What it does |
+|---|---|
+| `git status` | See what changed |
+| `git add -A` then `git commit -m "what changed"` | Save a version |
+| `git push` | Upload it |
+
+Your purchases, money plan and StockBot's answers are never included: git ignores those folders.

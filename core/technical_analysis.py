@@ -1,39 +1,12 @@
 """
-Technical Analysis — chart interpretation from OHLCV data.
+What someone who reads share charts would notice, in plain sentences.
 
-The bot reads the same DataFrame a human reads off a price chart, and produces
-sentence-form interpretations. No image processing, no LLM — just pandas math
-on the price history we already fetch in analyzer.get_stock_data().
+For reading only. Nothing here changes BUY or DON'T BUY: when these signals were
+tested on months they had not been fitted to, they did not predict anything.
 
-Each signal function takes the price-history DataFrame (and sometimes prior
-results) and returns either a signal dict or None if there's not enough data:
-
-    {
-        "name":    "Moving Average Cross",
-        "verdict": "bullish" | "bearish" | "neutral" | "caution",
-        "message": "Golden cross 4 sessions ago (50-DMA crossed above 200-DMA)",
-    }
-
-The master entrypoint `analyze_chart(hist)` runs all signal functions, drops
-the Nones, and rolls them up into:
-
-    {
-        "signals":        [ ...signal dicts... ],
-        "bullish_count":  int,
-        "bearish_count":  int,
-        "neutral_count":  int,
-        "net":            bullish - bearish,
-        "verdict":        overall direction,
-        "score_bonus":    int — small +/- to feed into score_sentiment,
-    }
-
-Architectural rule: this module does not import from analyzer or anything
-that depends on it — it stays a pure pandas computation layer so it can be
-unit-tested with a synthetic DataFrame.
-
-A note on the fetch window: callers must pass enough history. The MA-cross
-signal needs >=200 bars, the ATR-regime signal compares current to a ~1-year
-window. analyzer.get_stock_data uses period="1y" for exactly this reason.
+Works on daily prices alone (Open, High, Low, Close and, where known, Volume). It
+expects prices that are corrected for splits, as ``prices.history`` hands them out,
+and complete trading days: half a day's trading would look like a quiet day.
 """
 
 from __future__ import annotations
@@ -41,614 +14,383 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from core.factors import grouped
 
-# ── tiny helpers ──────────────────────────────────────────────────────────────
-def _mk(name: str, verdict: str, message: str) -> dict:
+# Ordinary stocks can't move more than 20% in a day on NSE, so a bigger step is either
+# rare news or a change of the company itself, such as a demerger nobody corrected for.
+_STEP_DOWN, _STEP_UP = -0.30, 0.45
+_FEWEST_DAYS = 30
+_FRESH = 8                                 # a turning point older than this says nothing about now
+
+# Warnings first, so that a page showing only a few lines can't hide them.
+_ORDER = ("bearish", "caution", "bullish", "neutral")
+
+
+def analyze_chart(hist: pd.DataFrame | None) -> dict:
+    """``{"signals": [{"name", "verdict", "message"}], "summary"}``, warnings first."""
+    bars = _clean(hist)
+    bars, step = _after_last_step(bars)
+    signals = [step] if step else []
+    if len(bars) >= _FEWEST_DAYS:
+        signals += [s for s in (look(bars) for look in _LOOKS) if s]
+    signals.sort(key=lambda s: (s is not step, _ORDER.index(s["verdict"])))
+    return {"signals": signals, "summary": _summary(signals, len(bars), step is not None)}
+
+
+def rsi(close: pd.Series, days: int = 14) -> pd.Series:
+    """Wilder's RSI, the one charting sites show: 0 to 100, how much of the recent movement
+    was upwards. 100 when the price only rose, missing when it did not move at all."""
+    move = close.diff()
+    up = move.clip(lower=0).ewm(alpha=1 / days, adjust=False).mean()
+    down = (-move).clip(lower=0).ewm(alpha=1 / days, adjust=False).mean()
+    return 100 * up / (up + down)
+
+
+# ── getting the prices ready ─────────────────────────────────────────────────
+def _clean(hist) -> pd.DataFrame:
+    """Only days with a complete price. One blank day would spoil every average it is in."""
+    columns = ["Open", "High", "Low", "Close", "Volume"]
+    if hist is None or not len(hist) or not {"Open", "High", "Low", "Close"} <= set(hist.columns):
+        return pd.DataFrame(columns=columns, dtype=float)
+    bars = hist.reindex(columns=columns).astype(float)
+    whole = (bars[columns[:4]] > 0).all(axis=1)
+    return bars[whole].sort_index()
+
+
+def _after_last_step(bars: pd.DataFrame) -> tuple[pd.DataFrame, dict | None]:
+    """Keep only the days after the last enormous one-day move, and say so. Averages that
+    mix prices from before and after it would describe two different companies."""
+    move = bars["Close"].pct_change()
+    steps = np.flatnonzero((move <= _STEP_DOWN) | (move >= _STEP_UP))
+    if not len(steps):
+        return bars, None
+    at = int(steps[-1])
+    size, day = move.iloc[at], bars.index[at]
+    when = f", on {day.day} {day:%b %Y}" if isinstance(day, pd.Timestamp) else ""
+    message = (f"The price {'fell' if size < 0 else 'rose'} {abs(size):.0%} in one day{when}. That can be real news, or a "
+               "change such as part of the company being split off. Older prices can't be compared, so only the days "
+               "since then are read here.")
+    return bars.iloc[at:], _signal("One huge move", "caution", message)
+
+
+def _signal(name: str, verdict: str, message: str) -> dict:
     return {"name": name, "verdict": verdict, "message": message}
 
 
-def _ema(s: pd.Series, n: int) -> pd.Series:
-    return s.ewm(span=n, adjust=False).mean()
+def _summary(signals: list[dict], days: int, stepped: bool) -> str:
+    if days < _FEWEST_DAYS:
+        since = " since that huge move" if stepped else ""
+        return f"There are only {days} trading days{since}, which is too few to read a chart."
+    count = {v: sum(s["verdict"] == v for s in signals) for v in _ORDER}
+    parts = [_count(count["bullish"], "good sign"), _count(count["bearish"], "bad sign"), _count(count["caution"], "warning")]
+    return f"The chart shows {parts[0]}, {parts[1]} and {parts[2]}. Charts only describe the past, so this does not change the answer."
 
 
-def _rsi(close: pd.Series, n: int = 14) -> pd.Series:
-    """Wilder's RSI."""
-    delta = close.diff()
-    gain  = delta.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
-    loss  = (-delta.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    rs    = gain / loss.replace(0, np.nan)
-    return 100 - 100 / (1 + rs)
+def _count(n: int, what: str) -> str:
+    return f"{n or 'no'} {what}{'' if n == 1 else 's'}"
 
 
-def _pivots(series: pd.Series, k: int = 3, want: str = "low") -> list[tuple[int, float]]:
-    """Return (position, value) of local extrema where the point is the min
-    (want='low') or max (want='high') within a ±k window. Strict-ish so we don't
-    flag every flat patch."""
-    vals = series.to_numpy(dtype=float)
-    out: list[tuple[int, float]] = []
-    for i in range(k, len(vals) - k):
-        window = vals[i - k:i + k + 1]
-        if np.isnan(window).any():
+def _price(value: float) -> str:
+    """Exact enough that a price and the average just under it don't look the same."""
+    return f"₹{value:.2f}" if value < 100 else f"₹{value:.1f}" if value < 1000 else f"₹{grouped(value)}"
+
+
+def _days_ago(n: int) -> str:
+    return "on the last trading day" if n == 0 else "1 trading day ago" if n == 1 else f"{n} trading days ago"
+
+
+def _average(bars: pd.DataFrame, days: int) -> float | None:
+    return float(bars["Close"].iloc[-days:].mean()) if len(bars) >= days else None
+
+
+def _long_trend_is_up(bars: pd.DataFrame) -> bool:
+    average = _average(bars, 200)
+    return average is not None and bars["Close"].iloc[-1] > average
+
+
+def _came_from(bars: pd.DataFrame, end: int = -1) -> int:
+    """+1 when the price was rising into the bar at ``end``, -1 when it was falling, else 0.
+    A reversal pattern means nothing without something to reverse."""
+    before = bars["Close"].iloc[:end]
+    if len(before) < 8:
+        return 0
+    change = before.iloc[-1] / before.iloc[-8] - 1
+    return 1 if change > 0.02 else -1 if change < -0.02 else 0
+
+
+# ── the longer trend ─────────────────────────────────────────────────────────
+def _averages_cross(bars):
+    if len(bars) < 200:
+        return None
+    close = bars["Close"]
+    gap = (close.rolling(50).mean() - close.rolling(200).mean()).dropna()
+    above = gap > 0
+    recent = above.iloc[-31:]
+    turned = np.flatnonzero(recent.to_numpy()[1:] != recent.to_numpy()[:-1])
+    if len(turned):
+        when = _days_ago(len(recent) - 2 - int(turned[-1]))
+        if above.iloc[-1]:
+            return _signal("Longer trend", "bullish", f"The average price of 50 days rose above the average of 200 days {when}. "
+                                                      "Many people read that as the start of a longer rise.")
+        return _signal("Longer trend", "bearish", f"The average price of 50 days fell below the average of 200 days {when}. "
+                                                  "Many people read that as the start of a longer fall.")
+    if above.iloc[-1]:
+        return _signal("Longer trend", "bullish", "The longer trend is up: the average price of the last 50 days is above that of the last 200.")
+    return _signal("Longer trend", "bearish", "The longer trend is down: the average price of the last 50 days is below that of the last 200.")
+
+
+def _against_averages(bars):
+    price, short, long = float(bars["Close"].iloc[-1]), _average(bars, 50), _average(bars, 200)
+    if short is None:
+        return None
+    if long is None:
+        side = "above" if price > short else "below"
+        return _signal("Price and its average", "bullish" if price > short else "bearish",
+                       f"At {_price(price)} the price is {side} its average of the last 50 trading days ({_price(short)}).")
+    if price > short and price > long:
+        return _signal("Price and its average", "bullish",
+                       f"At {_price(price)} the price is above its average of the last 50 days ({_price(short)}) and of the last 200 ({_price(long)}).")
+    if price <= short and price <= long:
+        return _signal("Price and its average", "bearish",
+                       f"At {_price(price)} the price is below its average of the last 50 days ({_price(short)}) and of the last 200 ({_price(long)}).")
+    what = "a dip in a longer rise" if price > long else "a bounce in a longer fall"
+    return _signal("Price and its average", "neutral",
+                   f"The price is {'below' if price > long else 'above'} its 50-day average but {'above' if price > long else 'below'} its 200-day average: {what}.")
+
+
+def _path(bars, days: int = 90):
+    """A straight line through 90 days, and where the price is now compared with it."""
+    if len(bars) < days:
+        return None
+    close = bars["Close"].iloc[-days:].to_numpy()
+    x = np.arange(days)
+    slope, start = np.polyfit(x, close, 1)
+    line = slope * x + start
+    spread = (close - line).std()
+    if spread <= 0 or line[0] <= 0:
+        return None
+    place = (close[-1] - line[-1]) / (2 * spread)      # -1 and +1 are the edges of the usual band
+    grew = slope * (days - 1) / close.mean() * 100
+    if grew > 5:
+        if place < -1:
+            return _signal("90-day path", "bearish", "The price has dropped clearly below the rising path it followed for 90 trading days.")
+        if place <= -0.7:
+            verdict, end = ("neutral", "while the longer trend is still up") if _long_trend_is_up(bars) else ("caution", "and it is below its 200-day average")
+            return _signal("90-day path", verdict, f"The price is at the low end of its rising path of the last 90 trading days, {end}.")
+        if place >= 0.7:
+            return _signal("90-day path", "caution", "The price is at the high end of its rising path of the last 90 trading days, so a pause is common.")
+        return _signal("90-day path", "bullish", f"The price has followed a rising path for 90 trading days (about {grew:.0f}% up).")
+    if grew < -5:
+        if place > 1:
+            return _signal("90-day path", "bullish", "The price has climbed clearly above the falling path it followed for 90 trading days.")
+        return _signal("90-day path", "bearish", f"The price has followed a falling path for 90 trading days (about {-grew:.0f}% down).")
+    return _signal("90-day path", "neutral", "The price has moved sideways for 90 trading days.")
+
+
+# ── speed and stretch ────────────────────────────────────────────────────────
+def _speed(bars):
+    """MACD: is the short average pulling away from the longer one?"""
+    if len(bars) < 60:
+        return None
+    close = bars["Close"]
+    fast = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    gap = (fast - fast.ewm(span=9, adjust=False).mean()).iloc[-10:]
+    now, speed = gap.iloc[-1], fast.iloc[-1]
+    if now > 0 and gap.min() < 0:
+        return _signal("Speed", "bullish", "The price picked up speed in the last 10 trading days (MACD turned up).")
+    if now < 0 and gap.max() > 0:
+        return _signal("Speed", "bearish", "The price lost speed in the last 10 trading days (MACD turned down).")
+    if now > 0 and speed > 0:
+        return _signal("Speed", "bullish", "The price is rising, and faster than before (MACD).")
+    if now < 0 and speed < 0:
+        return _signal("Speed", "bearish", "The price is falling, and faster than before (MACD).")
+    return _signal("Speed", "neutral", "The price has no clear speed in either direction (MACD).")
+
+
+def _stretch(bars):
+    """Far from its recent average. A price that fell far is a warning, never good news:
+    tested against all stocks on the same dates, such stocks did no better than the rest."""
+    close = bars["Close"].iloc[-20:]
+    spread = close.std()
+    if not spread > 0:
+        return None
+    place = (close.iloc[-1] - close.mean()) / spread
+    if place > 2:
+        return _signal("Stretch", "caution", "The price is unusually high compared with the last 20 trading days, so a pause is common.")
+    if place < -2:
+        return _signal("Stretch", "caution", "The price is unusually low compared with the last 20 trading days. That alone does not make it "
+                                             "cheap: falling prices often keep falling.")
+    high, low = bars["High"].iloc[-14:].max(), bars["Low"].iloc[-14:].min()
+    if high <= low:
+        return None
+    part = (bars["Close"].iloc[-1] - low) / (high - low)
+    where = "near the top" if part > 0.8 else "near the bottom" if part < 0.2 else "in the middle"
+    return _signal("Stretch", "neutral", f"The price is {where} of its range of the last 14 trading days.")
+
+
+def _daily_moves(bars):
+    """Measured in percent. In rupees, a stock that doubled would look twice as wild."""
+    if len(bars) < 60:
+        return None
+    before = bars["Close"].shift()
+    reach = pd.concat([bars["High"], before], axis=1).max(axis=1) - pd.concat([bars["Low"], before], axis=1).min(axis=1)
+    size = (reach / before * 100).rolling(14).mean().iloc[-252:]
+    now, usual = size.iloc[-1], size.median()
+    if not usual > 0:
+        return None
+    if now / usual > 1.5:
+        return _signal("Daily moves", "caution", f"It moves far more than usual: about {now:.1f}% between a day's low and high, against {usual:.1f}% normally.")
+    if now / usual < 0.7:
+        return _signal("Daily moves", "neutral", f"It is quieter than usual: about {now:.1f}% between a day's low and high, against {usual:.1f}% normally.")
+    return _signal("Daily moves", "neutral", f"It moves as much as usual: about {now:.1f}% between a day's low and high.")
+
+
+# ── levels ───────────────────────────────────────────────────────────────────
+def _turning_points(values: pd.Series, lows: bool, reach: int = 3) -> list[int]:
+    """Positions of the lows (or highs) of the days around them."""
+    v = values.to_numpy() if lows else -values.to_numpy()
+    return [i for i in range(reach, len(v) - reach) if v[i] == v[i - reach:i + reach + 1].min() and v[i] < v[i - 1]]
+
+
+def _levels(bars):
+    part = bars.iloc[-66:]
+    price = float(part["Close"].iloc[-1])
+    highs = [part["High"].iloc[i] for i in _turning_points(part["High"], lows=False)]
+    lows = [part["Low"].iloc[i] for i in _turning_points(part["Low"], lows=True)]
+    said = [f"up near {_price(low)} ({1 - low / price:.0%} lower)" for low in sorted(x for x in lows if x < price * 0.99)[-1:]]
+    said += [f"down near {_price(high)} ({high / price - 1:.0%} higher)" for high in sorted(x for x in highs if x > price * 1.01)[:1]]
+    return _signal("Nearby levels", "neutral", f"In the last 3 months it turned {' and '.join(said)}.") if said else None
+
+
+def _thirty_days(bars):
+    if len(bars) < 31:
+        return None
+    before = bars.iloc[-31:-1]
+    high, low, price = float(before["High"].max()), float(before["Low"].min()), float(bars["Close"].iloc[-1])
+    busy = _busy(bars)
+    crowd = f", with {busy:.1f} times the usual trading" if busy is not None and busy >= 1.5 else ""
+    if price > high:
+        quiet = "" if crowd or busy is None else ". Trading was not much higher than usual, so it may not last"
+        return _signal("30-day range", "bullish", f"The price closed above its highest point of the 30 trading days before ({_price(high)}){crowd}{quiet}.")
+    if price < low:
+        return _signal("30-day range", "bearish", f"The price closed below its lowest point of the 30 trading days before ({_price(low)}){crowd}.")
+    if price < low * 1.02:
+        return _signal("30-day range", "caution", f"The price is close to its lowest point of the last 30 trading days ({_price(low)}).")
+    if price > high * 0.98:
+        return _signal("30-day range", "neutral", f"The price is close to its highest point of the last 30 trading days ({_price(high)}).")
+    return None
+
+
+# ── trading volume ───────────────────────────────────────────────────────────
+def _busy(bars) -> float | None:
+    """The last day's trading compared with the 20 days before it."""
+    usual, last = bars["Volume"].iloc[-21:-1].mean(), bars["Volume"].iloc[-1]
+    return float(last / usual) if len(bars) >= 21 and usual > 0 and last >= 0 else None
+
+
+def _last_day(bars):
+    busy = _busy(bars)
+    move = (bars["Close"].iloc[-1] / bars["Close"].iloc[-2] - 1) * 100
+    if busy is None or busy < 2 or abs(move) < 0.1:
+        return None
+    way, verdict = ("rose", "bullish") if move > 0 else ("fell", "bearish")
+    return _signal("Last day's trading", verdict, f"On the last trading day the price {way} {abs(move):.1f}% with {busy:.1f} times the usual trading.")
+
+
+def _buyers_or_sellers(bars):
+    """How much of the trading happened on rising days. Compared with all trading in the
+    same days, so it does not depend on where the price history happens to begin."""
+    move, volume = bars["Close"].diff().iloc[-20:], bars["Volume"].iloc[-20:]
+    total = volume[move != 0].sum()
+    if len(bars) < 21 or volume.isna().any() or not total > 0:
+        return None
+    rising = volume[move > 0].sum() / total
+    if rising >= 0.625:
+        return _signal("Who is busier", "bullish", f"Over the last 20 trading days, {rising:.0%} of the trading was on days when the price rose.")
+    if rising <= 0.375:
+        return _signal("Who is busier", "bearish", f"Over the last 20 trading days, {1 - rising:.0%} of the trading was on days when the price fell.")
+    return _signal("Who is busier", "neutral", "Over the last 20 trading days, rising and falling days had about the same amount of trading.")
+
+
+# ── tiring moves ─────────────────────────────────────────────────────────────
+def _tiring(bars, measure: pd.Series, name: str, low_text: str, high_text: str, days: int = 40):
+    """The price reached a new extreme while ``measure`` did not go along. Both sides are
+    checked and the newer one counts, and only while it is fresh."""
+    if len(bars) < days + 15:
+        return None
+    part, m = bars.iloc[-days:], measure.iloc[-days:].to_numpy()
+    found = []
+    for lows, column in ((True, "Low"), (False, "High")):
+        turns = _turning_points(part[column], lows)
+        if len(turns) < 2 or days - 1 - turns[-1] > _FRESH:
             continue
-        if want == "low" and vals[i] == window.min() and vals[i] < vals[i - 1]:
-            out.append((i, float(vals[i])))
-        elif want == "high" and vals[i] == window.max() and vals[i] > vals[i - 1]:
-            out.append((i, float(vals[i])))
-    return out
+        a, b = turns[-2:]
+        price, gap = part[column].to_numpy(), m[b] - m[a]
+        if lows and price[b] < price[a] and gap > 0:
+            found.append((b, _signal(name, "bullish", low_text.format(m[a], m[b]))))
+        elif not lows and price[b] > price[a] and gap < 0:
+            found.append((b, _signal(name, "bearish", high_text.format(m[a], m[b]))))
+    return max(found, key=lambda f: f[0])[1] if found else None
 
 
-# ── trend ─────────────────────────────────────────────────────────────────────
-def signal_ma_cross(hist: pd.DataFrame) -> dict | None:
-    """Golden / death cross between 50-DMA and 200-DMA in the last 30 sessions."""
-    if len(hist) < 205:
+def _tiring_strength(bars):
+    return _tiring(bars, rsi(bars["Close"]).round(), "Selling or buying is tiring",
+                   "The price made a new low, but the selling was weaker than at the low before (RSI {:.0f}, then {:.0f}).",
+                   "The price made a new high, but the buying was weaker than at the high before (RSI {:.0f}, then {:.0f}).")
+
+
+def _tiring_volume(bars):
+    if bars["Volume"].isna().any():
         return None
-    close = hist["Close"]
-    dma50  = close.rolling(50).mean()
-    dma200 = close.rolling(200).mean()
-    diff = (dma50 - dma200).dropna()
-    if len(diff) < 30:
+    flow = (np.sign(bars["Close"].diff()).fillna(0) * bars["Volume"]).cumsum()
+    return _tiring(bars, flow, "Trading does not follow the price",
+                   "The price made a new low, but since the low before it more shares were traded on rising days than on falling days.",
+                   "The price made a new high, but since the high before it more shares were traded on falling days than on rising days.")
+
+
+# ── shapes of the last days ──────────────────────────────────────────────────
+def _last_candle(bars):
+    if len(bars) < 10:
         return None
-
-    # Look for a sign change in the last 30 sessions
-    recent = diff.iloc[-30:]
-    sign = recent.apply(lambda x: 1 if x > 0 else -1 if x < 0 else 0)
-    # Find the last index where sign flipped
-    flipped_at = None
-    for i in range(len(sign) - 1, 0, -1):
-        if sign.iloc[i] != sign.iloc[i-1] and sign.iloc[i] != 0:
-            flipped_at = i
-            break
-
-    if flipped_at is not None:
-        days_ago = len(sign) - 1 - flipped_at
-        if sign.iloc[flipped_at] > 0:
-            return _mk("MA Cross", "bullish",
-                       f"Golden cross {days_ago} session{'s' if days_ago != 1 else ''} ago "
-                       f"(50-DMA crossed above 200-DMA)")
-        else:
-            return _mk("MA Cross", "bearish",
-                       f"Death cross {days_ago} session{'s' if days_ago != 1 else ''} ago "
-                       f"(50-DMA crossed below 200-DMA)")
-
-    # No recent cross — report current configuration
-    if diff.iloc[-1] > 0:
-        return _mk("MA Cross", "bullish",
-                   "50-DMA above 200-DMA — long-term uptrend intact")
-    else:
-        return _mk("MA Cross", "bearish",
-                   "50-DMA below 200-DMA — long-term downtrend intact")
-
-
-def signal_price_vs_mas(hist: pd.DataFrame) -> dict | None:
-    """Where price sits relative to 50-DMA and 200-DMA."""
-    if len(hist) < 50:
+    o, h, l, c = bars[["Open", "High", "Low", "Close"]].iloc[-1]
+    o1, c1 = bars[["Open", "Close"]].iloc[-2]
+    size, body = h - l, abs(c - o)
+    if size <= 0:
         return None
-    close = hist["Close"].iloc[-1]
-    dma50 = hist["Close"].rolling(50).mean().iloc[-1]
-    have_200 = len(hist) >= 200
-    dma200 = hist["Close"].rolling(200).mean().iloc[-1] if have_200 else None
-
-    above_50  = close > dma50
-    above_200 = (dma200 is not None) and (close > dma200)
-
-    if have_200:
-        if above_50 and above_200:
-            return _mk("Price vs MAs", "bullish",
-                       f"Price ₹{close:,.0f} above both 50-DMA (₹{dma50:,.0f}) "
-                       f"and 200-DMA (₹{dma200:,.0f})")
-        if not above_50 and not above_200:
-            return _mk("Price vs MAs", "bearish",
-                       f"Price ₹{close:,.0f} below both 50-DMA (₹{dma50:,.0f}) "
-                       f"and 200-DMA (₹{dma200:,.0f})")
-        return _mk("Price vs MAs", "neutral",
-                   f"Mixed: price {'above' if above_50 else 'below'} 50-DMA, "
-                   f"{'above' if above_200 else 'below'} 200-DMA")
-
-    # Only 50-DMA available
-    if above_50:
-        return _mk("Price vs MAs", "bullish", f"Price above 50-DMA (₹{dma50:,.0f})")
-    return _mk("Price vs MAs", "bearish", f"Price below 50-DMA (₹{dma50:,.0f})")
-
-
-# ── momentum ──────────────────────────────────────────────────────────────────
-def signal_macd(hist: pd.DataFrame) -> dict | None:
-    """MACD line vs signal line — look for recent crossover, else current state."""
-    if len(hist) < 35:
-        return None
-    close = hist["Close"]
-    macd_line = _ema(close, 12) - _ema(close, 26)
-    signal_line = _ema(macd_line, 9)
-    hist_diff = macd_line - signal_line
-
-    # Cross detection over last 10 sessions
-    recent = hist_diff.iloc[-10:]
-    crossed_up   = (recent.iloc[-1] > 0) and (recent.min() < 0)
-    crossed_down = (recent.iloc[-1] < 0) and (recent.max() > 0)
-
-    macd_val = macd_line.iloc[-1]
-    if crossed_up:
-        return _mk("MACD", "bullish",
-                   f"MACD crossed above signal in last 10d (MACD {macd_val:+.2f}) — momentum turning up")
-    if crossed_down:
-        return _mk("MACD", "bearish",
-                   f"MACD crossed below signal in last 10d (MACD {macd_val:+.2f}) — momentum turning down")
-    if hist_diff.iloc[-1] > 0 and macd_val > 0:
-        return _mk("MACD", "bullish", f"MACD above signal and above zero — momentum positive")
-    if hist_diff.iloc[-1] < 0 and macd_val < 0:
-        return _mk("MACD", "bearish", f"MACD below signal and below zero — momentum negative")
-    return _mk("MACD", "neutral", f"MACD {macd_val:+.2f} — no clear momentum signal")
-
-
-def signal_stochastic(hist: pd.DataFrame) -> dict | None:
-    """Stochastic %K — overbought / oversold."""
-    if len(hist) < 14:
-        return None
-    high14 = hist["High"].rolling(14).max().iloc[-1]
-    low14  = hist["Low"].rolling(14).min().iloc[-1]
-    close  = hist["Close"].iloc[-1]
-    if high14 == low14:
-        return None
-    k = (close - low14) / (high14 - low14) * 100
-    if k > 80:
-        return _mk("Stochastic", "caution",   f"Stoch %K {k:.0f} — overbought")
-    if k < 20:
-        return _mk("Stochastic", "bullish",   f"Stoch %K {k:.0f} — oversold, mean-reversion candidate")
-    return _mk("Stochastic", "neutral", f"Stoch %K {k:.0f} — neutral range")
-
-
-# ── volatility / location ─────────────────────────────────────────────────────
-def signal_bollinger(hist: pd.DataFrame) -> dict | None:
-    """Position within 20-day, 2-sigma Bollinger Bands."""
-    if len(hist) < 20:
-        return None
-    close = hist["Close"]
-    mid   = close.rolling(20).mean().iloc[-1]
-    std   = close.rolling(20).std().iloc[-1]
-    if not std or pd.isna(std):
-        return None
-    upper = mid + 2 * std
-    lower = mid - 2 * std
-    px = close.iloc[-1]
-    pct = (px - lower) / (upper - lower) * 100   # 0 = lower band, 100 = upper
-
-    if px > upper:
-        return _mk("Bollinger", "caution",
-                   f"Price ₹{px:,.0f} above upper band — extended; pullback risk")
-    if px < lower:
-        return _mk("Bollinger", "bullish",
-                   f"Price ₹{px:,.0f} below lower band — stretched oversold")
-    if pct > 85:
-        return _mk("Bollinger", "caution", f"Price in upper Bollinger zone ({pct:.0f}%)")
-    if pct < 15:
-        return _mk("Bollinger", "bullish", f"Price in lower Bollinger zone ({pct:.0f}%)")
-    return _mk("Bollinger", "neutral", f"Price mid-band ({pct:.0f}%)")
-
-
-def signal_atr_regime(hist: pd.DataFrame) -> dict | None:
-    """Compare current 14d ATR to its 1-year median — vol regime."""
-    if len(hist) < 60:
-        return None
-    high, low, close = hist["High"], hist["Low"], hist["Close"]
-    prev_close = close.shift(1)
-    tr = pd.concat([
-        (high - low).abs(),
-        (high - prev_close).abs(),
-        (low  - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    atr = tr.rolling(14).mean()
-    cur = atr.iloc[-1]
-    baseline = atr.iloc[-min(len(atr), 252):].median()
-    if not cur or not baseline:
-        return None
-    ratio = cur / baseline
-    last_px = close.iloc[-1]
-    atr_pct = (cur / last_px) * 100 if last_px else 0
-
-    if ratio > 1.5:
-        return _mk("Volatility", "caution",
-                   f"ATR {atr_pct:.1f}% of price — {ratio:.1f}× normal; volatile tape")
-    if ratio < 0.7:
-        return _mk("Volatility", "neutral",
-                   f"ATR {atr_pct:.1f}% of price — {ratio:.1f}× normal; compression (often precedes a move)")
-    return _mk("Volatility", "neutral", f"ATR {atr_pct:.1f}% of price — normal range")
-
-
-# ── structure: support / resistance, breakouts ───────────────────────────────
-def _swing_levels(hist: pd.DataFrame, window: int = 60, k: int = 3) -> tuple[list[float], list[float]]:
-    """Crude pivot detector: a bar is a swing high if its High > the High of
-    the surrounding `k` bars on each side; symmetric for lows. Returns the
-    sorted unique pivot prices over the last `window` sessions."""
-    if len(hist) < window + 2 * k:
-        sub = hist
-    else:
-        sub = hist.iloc[-(window + 2 * k):]
-    highs, lows = [], []
-    H, L = sub["High"].values, sub["Low"].values
-    for i in range(k, len(sub) - k):
-        if H[i] == max(H[i-k:i+k+1]):
-            highs.append(float(H[i]))
-        if L[i] == min(L[i-k:i+k+1]):
-            lows.append(float(L[i]))
-    return sorted(set(highs)), sorted(set(lows))
-
-
-def signal_support_resistance(hist: pd.DataFrame) -> dict | None:
-    """Nearest pivot above (resistance) and below (support); flag tight levels."""
-    if len(hist) < 30:
-        return None
-    highs, lows = _swing_levels(hist)
-    px = float(hist["Close"].iloc[-1])
-    res = min((h for h in highs if h > px), default=None)
-    sup = max((l for l in lows  if l < px), default=None)
-    if res is None and sup is None:
-        return None
-    parts = []
-    if sup is not None:
-        d = (px - sup) / px * 100
-        parts.append(f"support ₹{sup:,.0f} (-{d:.1f}%)")
-    if res is not None:
-        d = (res - px) / px * 100
-        parts.append(f"resistance ₹{res:,.0f} (+{d:.1f}%)")
-    return _mk("Support/Resistance", "neutral", "Nearest " + ", ".join(parts))
-
-
-def signal_breakout(hist: pd.DataFrame) -> dict | None:
-    """Breakout above 30-day high / breakdown below 30-day low, volume-aware."""
-    if len(hist) < 35:
-        return None
-    last_n = hist.iloc[-31:-1]                # 30 days excluding today
-    range_high = float(last_n["High"].max())
-    range_low  = float(last_n["Low"].min())
-    px = float(hist["Close"].iloc[-1])
-    last_vol = float(hist["Volume"].iloc[-1])
-    avg_vol  = float(hist["Volume"].iloc[-21:-1].mean()) or 0.0
-
-    vol_mult = (last_vol / avg_vol) if avg_vol else 0.0
-
-    if px > range_high:
-        confirm = f" on {vol_mult:.1f}× avg volume" if vol_mult >= 1.5 else " (volume light — watch for follow-through)"
-        return _mk("Breakout", "bullish",
-                   f"Broke 30-day high ₹{range_high:,.0f}{confirm}")
-    if px < range_low:
-        confirm = f" on {vol_mult:.1f}× avg volume" if vol_mult >= 1.5 else ""
-        return _mk("Breakout", "bearish",
-                   f"Broke 30-day low ₹{range_low:,.0f}{confirm}")
-
-    # No breakout — show how close we are to either edge
-    headroom_up   = (range_high - px) / px * 100
-    headroom_down = (px - range_low)  / px * 100
-    if headroom_up < 2:
-        return _mk("Breakout", "caution",
-                   f"Coiling under 30d high ₹{range_high:,.0f} (within {headroom_up:.1f}%)")
-    if headroom_down < 2:
-        return _mk("Breakout", "caution",
-                   f"Coiling above 30d low ₹{range_low:,.0f} (within {headroom_down:.1f}%)")
+    above, below, before = h - max(o, c), min(o, c) - l, _came_from(bars)
+    if before < 0 and c1 < o1 and c > o and c >= o1 and o <= c1:
+        return _signal("Last day's shape", "bullish", "After falling for days, the price won back more than the whole fall of the day before.")
+    if before > 0 and c1 > o1 and c < o and c <= o1 and o >= c1:
+        return _signal("Last day's shape", "bearish", "After rising for days, the price lost more than the whole rise of the day before.")
+    if before < 0 and body < 0.35 * size and below >= 2 * body and above <= body:
+        return _signal("Last day's shape", "bullish", "After falling for days, the price dropped again but recovered before the close: buyers came back.")
+    if before > 0 and body < 0.35 * size and above >= 2 * body and below <= body:
+        return _signal("Last day's shape", "bearish", "After rising for days, the price jumped but gave it all back before the close: sellers came in.")
     return None
 
 
-# ── volume ────────────────────────────────────────────────────────────────────
-def signal_obv(hist: pd.DataFrame) -> dict | None:
-    """OBV trend over last 20 sessions — direction tells accumulation vs distribution."""
-    if len(hist) < 25:
+def _three_days(bars):
+    if len(bars) < 12:
         return None
-    close, vol = hist["Close"], hist["Volume"]
-    direction = (close.diff() > 0).astype(int) - (close.diff() < 0).astype(int)
-    obv = (direction * vol).cumsum()
-    recent = obv.iloc[-20:]
-    if recent.iloc[-1] > recent.iloc[0] * 1.05:
-        return _mk("OBV", "bullish", "OBV trending up — accumulation over last 20 sessions")
-    if recent.iloc[-1] < recent.iloc[0] * 0.95:
-        return _mk("OBV", "bearish", "OBV trending down — distribution over last 20 sessions")
-    return _mk("OBV", "neutral", "OBV flat — no clear accumulation/distribution")
-
-
-def signal_volume_confirmation(hist: pd.DataFrame) -> dict | None:
-    """Latest bar's volume relative to 20-day average, in the context of the move."""
-    if len(hist) < 21:
+    last = bars.iloc[-3:]
+    o, h, l, c = (last[k].to_numpy() for k in ("Open", "High", "Low", "Close"))
+    size, body = h - l, c - o
+    if (size <= 0).any():
         return None
-    last_vol = float(hist["Volume"].iloc[-1])
-    avg_vol  = float(hist["Volume"].iloc[-21:-1].mean()) or 0.0
-    if not avg_vol:
-        return None
-    mult = last_vol / avg_vol
-    move = float(hist["Close"].iloc[-1] - hist["Close"].iloc[-2]) if len(hist) >= 2 else 0.0
-    pct  = (move / hist["Close"].iloc[-2] * 100) if len(hist) >= 2 else 0.0
-
-    if mult >= 2.0 and pct > 0:
-        return _mk("Volume", "bullish",
-                   f"Today {mult:.1f}× avg volume on +{pct:.1f}% close — institutional buying")
-    if mult >= 2.0 and pct < 0:
-        return _mk("Volume", "bearish",
-                   f"Today {mult:.1f}× avg volume on {pct:.1f}% close — distribution")
-    if mult >= 1.5:
-        return _mk("Volume", "neutral", f"Today {mult:.1f}× avg volume — above-average activity")
+    strong, end = np.abs(body) >= 0.5 * size, (c - l) / size
+    if (strong & (body > 0) & (end >= 0.75)).all() and c[0] < c[1] < c[2]:
+        return _signal("Last three days", "bullish", "Three strong rising days in a row, each closing near its high.")
+    if (strong & (body < 0) & (end <= 0.25)).all() and c[0] > c[1] > c[2]:
+        return _signal("Last three days", "bearish", "Three strong falling days in a row, each closing near its low.")
+    usual = (bars["Close"] - bars["Open"]).abs().iloc[-23:-3].mean()
+    before, middle = _came_from(bars, end=-2), (o[0] + c[0]) / 2
+    if abs(body[0]) > usual > 2 * abs(body[1]):
+        if before < 0 and body[0] < 0 < body[2] and c[2] > middle:
+            return _signal("Last three days", "bullish", "After falling for days, the price paused and then won back most of its last big fall.")
+        if before > 0 and body[2] < 0 < body[0] and c[2] < middle:
+            return _signal("Last three days", "bearish", "After rising for days, the price paused and then lost most of its last big rise.")
     return None
 
 
-# ── candles (last 1-2 bars) ───────────────────────────────────────────────────
-def signal_candles(hist: pd.DataFrame) -> dict | None:
-    """Hammer / Doji / Engulfing on the latest bars. One signal max — most recent wins."""
-    if len(hist) < 2:
-        return None
-    o, h, l, c   = (float(hist[col].iloc[-1]) for col in ("Open", "High", "Low", "Close"))
-    o1, h1, l1, c1 = (float(hist[col].iloc[-2]) for col in ("Open", "High", "Low", "Close"))
-
-    body       = abs(c - o)
-    rng        = h - l
-    upper_wick = h - max(o, c)
-    lower_wick = min(o, c) - l
-    if rng <= 0:
-        return None
-
-    # Bullish engulfing: prev red, today green, today's body engulfs prev's
-    if c1 < o1 and c > o and c >= o1 and o <= c1:
-        return _mk("Candle", "bullish", "Bullish engulfing — today's green candle engulfed yesterday's red")
-    # Bearish engulfing
-    if c1 > o1 and c < o and c <= o1 and o >= c1:
-        return _mk("Candle", "bearish", "Bearish engulfing — today's red candle engulfed yesterday's green")
-    # Hammer: small body in upper third, long lower wick (>=2× body)
-    if body / rng < 0.35 and lower_wick >= 2 * body and upper_wick <= body:
-        return _mk("Candle", "bullish", "Hammer — long lower wick, possible reversal up")
-    # Shooting star: small body in lower third, long upper wick
-    if body / rng < 0.35 and upper_wick >= 2 * body and lower_wick <= body:
-        return _mk("Candle", "bearish", "Shooting star — long upper wick, possible reversal down")
-    # Doji: body very small relative to range
-    if body / rng < 0.1:
-        return _mk("Candle", "caution", "Doji — open ≈ close, indecision")
-    return None
-
-
-# ── chart-read v2: divergences, trend channel, multi-bar candles ──────────────
-# These were added in Phase 2 (chart-read v2). They are DISPLAY-ONLY (weight 0
-# in SIGNAL_WEIGHTS) — the score-bonus weights were fitted on the original 11
-# signals by validate_chart_signals.py, and adding new signals to the weighted
-# sum without re-running that backtest would invalidate it. They enrich the
-# BUY/SELL cards now; promote them to non-zero weight only after a fresh
-# backtest measures their forward edge.
-
-def signal_rsi_divergence(hist: pd.DataFrame, lookback: int = 40) -> dict | None:
-    """Regular RSI/price divergence over the last `lookback` bars.
-
-    Bullish: price prints a lower low while RSI prints a higher low (selling
-    momentum fading). Bearish: price prints a higher high while RSI prints a
-    lower high (buying momentum fading)."""
-    if len(hist) < lookback + 15:
-        return None
-    close = hist["Close"].iloc[-lookback:]
-    low   = hist["Low"].iloc[-lookback:]
-    high  = hist["High"].iloc[-lookback:]
-    rsi   = _rsi(hist["Close"]).iloc[-lookback:]
-
-    lows  = _pivots(low,  k=3, want="low")
-    highs = _pivots(high, k=3, want="high")
-
-    if len(lows) >= 2:
-        (i1, p1), (i2, p2) = lows[-2], lows[-1]
-        r1, r2 = float(rsi.iloc[i1]), float(rsi.iloc[i2])
-        if not (np.isnan(r1) or np.isnan(r2)) and p2 < p1 and r2 > r1 + 1:
-            return _mk("RSI Divergence", "bullish",
-                       f"Bullish divergence — price lower low but RSI rising "
-                       f"({r1:.0f}→{r2:.0f}); selling momentum fading")
-    if len(highs) >= 2:
-        (i1, p1), (i2, p2) = highs[-2], highs[-1]
-        r1, r2 = float(rsi.iloc[i1]), float(rsi.iloc[i2])
-        if not (np.isnan(r1) or np.isnan(r2)) and p2 > p1 and r2 < r1 - 1:
-            return _mk("RSI Divergence", "bearish",
-                       f"Bearish divergence — price higher high but RSI falling "
-                       f"({r1:.0f}→{r2:.0f}); buying momentum fading")
-    return None
-
-
-def signal_obv_divergence(hist: pd.DataFrame, lookback: int = 40) -> dict | None:
-    """OBV/price divergence: price makes a new extreme that volume flow doesn't
-    confirm. Bullish = price lower low, OBV higher low. Bearish = inverse."""
-    if len(hist) < lookback + 5:
-        return None
-    close = hist["Close"]
-    direction = (close.diff() > 0).astype(int) - (close.diff() < 0).astype(int)
-    obv = (direction * hist["Volume"]).cumsum().iloc[-lookback:]
-    low  = hist["Low"].iloc[-lookback:]
-    high = hist["High"].iloc[-lookback:]
-
-    lows  = _pivots(low,  k=3, want="low")
-    highs = _pivots(high, k=3, want="high")
-
-    if len(lows) >= 2:
-        (i1, p1), (i2, p2) = lows[-2], lows[-1]
-        o1, o2 = float(obv.iloc[i1]), float(obv.iloc[i2])
-        if p2 < p1 and o2 > o1:
-            return _mk("OBV Divergence", "bullish",
-                       "Bullish divergence — price lower low but OBV higher low; "
-                       "accumulation under weakness")
-    if len(highs) >= 2:
-        (i1, p1), (i2, p2) = highs[-2], highs[-1]
-        o1, o2 = float(obv.iloc[i1]), float(obv.iloc[i2])
-        if p2 > p1 and o2 < o1:
-            return _mk("OBV Divergence", "bearish",
-                       "Bearish divergence — price higher high but OBV lower high; "
-                       "distribution into strength")
-    return None
-
-
-def signal_trend_channel(hist: pd.DataFrame, lookback: int = 90) -> dict | None:
-    """Fit a least-squares line to the last `lookback` closes and report the
-    channel: slope direction + where price sits within the ±2σ residual band."""
-    if len(hist) < lookback:
-        return None
-    close = hist["Close"].iloc[-lookback:].to_numpy(dtype=float)
-    if np.isnan(close).any():
-        return None
-    x = np.arange(len(close))
-    slope, intercept = np.polyfit(x, close, 1)
-    fit  = slope * x + intercept
-    resid = close - fit
-    sigma = resid.std()
-    if sigma <= 0:
-        return None
-
-    last_price = close[-1]
-    last_fit   = fit[-1]
-    pos = (last_price - last_fit) / (2 * sigma)   # -1 = lower band, +1 = upper band
-    pos = max(-1.5, min(1.5, pos))
-    avg_price = close.mean()
-    slope_pct = slope / avg_price * 100 * len(close)   # ≈ % move across the window
-
-    if slope_pct > 5:
-        trend = f"uptrend (+{slope_pct:.0f}% over {lookback}d)"
-        if pos <= -0.7:
-            return _mk("Trend Channel", "bullish",
-                       f"Rising channel, price near lower band — pullback buy zone in an {trend}")
-        if pos >= 0.7:
-            return _mk("Trend Channel", "caution",
-                       f"Rising channel, price near upper band — extended within {trend}")
-        return _mk("Trend Channel", "bullish", f"Price tracking a {trend}")
-    if slope_pct < -5:
-        trend = f"downtrend ({slope_pct:.0f}% over {lookback}d)"
-        if pos >= 0.7:
-            return _mk("Trend Channel", "bearish",
-                       f"Falling channel, price near upper band — bounce-to-sell zone in a {trend}")
-        return _mk("Trend Channel", "bearish", f"Price tracking a {trend}")
-    return _mk("Trend Channel", "neutral",
-               f"Sideways channel (slope ~{slope_pct:+.0f}% over {lookback}d) — no trend")
-
-
-def signal_multibar_candles(hist: pd.DataFrame) -> dict | None:
-    """Three-bar reversal/continuation patterns the single-bar signal misses:
-    morning/evening star, three white soldiers / three black crows."""
-    if len(hist) < 3:
-        return None
-    o = hist["Open"].iloc[-3:].to_numpy(dtype=float)
-    c = hist["Close"].iloc[-3:].to_numpy(dtype=float)
-    body = np.abs(c - o)
-    avg_body = body.mean() or 1e-9
-
-    # Three white soldiers — three rising green candles, each opening within
-    # the prior body and closing near its high.
-    if all(c[i] > o[i] for i in range(3)) and c[2] > c[1] > c[0] \
-       and o[1] > o[0] and o[2] > o[1]:
-        return _mk("Multi-bar Candle", "bullish",
-                   "Three white soldiers — three strong up days, momentum building")
-    # Three black crows
-    if all(c[i] < o[i] for i in range(3)) and c[2] < c[1] < c[0] \
-       and o[1] < o[0] and o[2] < o[1]:
-        return _mk("Multi-bar Candle", "bearish",
-                   "Three black crows — three strong down days, momentum breaking")
-    # Morning star — long red, small-body gap-down, long green closing into bar 1
-    if c[0] < o[0] and body[0] > avg_body and body[1] < avg_body * 0.5 \
-       and c[2] > o[2] and c[2] > (o[0] + c[0]) / 2:
-        return _mk("Multi-bar Candle", "bullish",
-                   "Morning star — bottoming reversal after a down leg")
-    # Evening star — long green, small-body, long red closing into bar 1
-    if c[0] > o[0] and body[0] > avg_body and body[1] < avg_body * 0.5 \
-       and c[2] < o[2] and c[2] < (o[0] + c[0]) / 2:
-        return _mk("Multi-bar Candle", "bearish",
-                   "Evening star — topping reversal after an up leg")
-    return None
-
-
-# ── master ────────────────────────────────────────────────────────────────────
-_SIGNAL_FUNCTIONS = [
-    signal_ma_cross,
-    signal_price_vs_mas,
-    signal_macd,
-    signal_stochastic,
-    signal_bollinger,
-    signal_atr_regime,
-    signal_support_resistance,
-    signal_breakout,
-    signal_obv,
-    signal_volume_confirmation,
-    signal_candles,
-    signal_rsi_divergence,
-    signal_obv_divergence,
-    signal_trend_channel,
-    signal_multibar_candles,
-]
-
-# Per-signal weights, set from the 30/60/90-day market-relative backtest in
-# validate_chart_signals.py against the Nifty 500. The numbers in the comments
-# are the average per-signal edge (bullish-bucket excess return minus
-# bearish-bucket excess return) across the three lookbacks.
-#
-# Positive weight → bullish verdict adds to score, bearish subtracts.
-# Negative weight → signal is contrarian (false-breakout phenomenon).
-# Zero weight     → signal is descriptive only; doesn't affect score.
-SIGNAL_WEIGHTS: dict[str, int] = {
-    "Volume":             +3,   # edge avg +9.9 across 30/60/90d
-    "Stochastic":         +3,   # edge avg +7.5 — oversold bounces are real
-    "Bollinger":          +2,   # edge avg +6.0 — band position predictive
-    "MACD":               +1,   # edge avg +1.6 — weak but consistent positive
-    "Breakout":           -2,   # edge avg -5.0 — false-breakout in Indian small/mid caps
-    "Candle":              0,   # 5-10d signal tested on wrong horizon — drop
-    "MA Cross":            0,   # edge ~0 — describes state, no forward predictive
-    "Price vs MAs":        0,   # edge ~0 — same
-    "OBV":                 0,   # edge ~0 — too noisy across windows
-    "Volatility":          0,   # sample size too small to weight
-    "Support/Resistance":  0,   # sample size too small to weight
-    # chart-read v2 — display-only until a fresh backtest measures their edge
-    "RSI Divergence":      0,
-    "OBV Divergence":      0,
-    "Trend Channel":       0,
-    "Multi-bar Candle":    0,
-}
-
-
-def _weighted_bonus(signals: list[dict]) -> int:
-    """Sum each signal's (weight × verdict-direction). Caution counts as half
-    a bearish hit. Final value clipped to ±10 so the chart bonus can't dominate
-    the factor sum."""
-    total = 0.0
-    for s in signals:
-        w = SIGNAL_WEIGHTS.get(s["name"], 0)
-        if w == 0:
-            continue
-        v = s["verdict"]
-        if v == "bullish":
-            total += w
-        elif v == "bearish":
-            total -= w
-        elif v == "caution":
-            # Caution flags overextended states — treat as half-bearish
-            total -= w * 0.5
-    return max(-10, min(10, round(total)))
-
-
-def analyze_chart(hist: pd.DataFrame) -> dict:
-    """Run every signal function; return rollup + per-signal list."""
-    if hist is None or hist.empty:
-        return {"signals": [], "bullish_count": 0, "bearish_count": 0,
-                "neutral_count": 0, "net": 0, "verdict": "neutral", "score_bonus": 0}
-
-    signals: list[dict] = []
-    for fn in _SIGNAL_FUNCTIONS:
-        try:
-            sig = fn(hist)
-        except Exception:
-            sig = None
-        if sig:
-            signals.append(sig)
-
-    b = sum(1 for s in signals if s["verdict"] == "bullish")
-    r = sum(1 for s in signals if s["verdict"] == "bearish")
-    n = sum(1 for s in signals if s["verdict"] in ("neutral", "caution"))
-    net = b - r
-
-    # Score-bonus + final verdict come from the weighted formula, not raw counts.
-    # See SIGNAL_WEIGHTS above for the empirical basis.
-    bonus = _weighted_bonus(signals)
-    if bonus >= 3:
-        verdict = "bullish"
-    elif bonus <= -3:
-        verdict = "bearish"
-    else:
-        verdict = "neutral"
-
-    return {
-        "signals":       signals,
-        "bullish_count": b,
-        "bearish_count": r,
-        "neutral_count": n,
-        "net":           net,
-        "verdict":       verdict,
-        "score_bonus":   bonus,
-    }
+_LOOKS = (_averages_cross, _against_averages, _path, _speed, _stretch, _thirty_days, _last_day, _buyers_or_sellers,
+          _tiring_strength, _tiring_volume, _last_candle, _three_days, _daily_moves, _levels)

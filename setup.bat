@@ -1,26 +1,28 @@
 @echo off
-echo.
-echo  StockBot India -- Windows Setup
-echo  ================================
-echo.
+rem One-time setup: a private Python environment with everything StockBot needs.
+cd /d "%~dp0"
 
-python --version 2>nul || (echo ERROR: Python not found. Install from python.org && pause && exit /b 1)
+python -c "import sys; sys.exit(sys.version_info < (3, 11))" 2>nul
+if errorlevel 1 (
+    echo StockBot needs Python 3.11 or newer. Get it from https://www.python.org/downloads/ and run this again.
+    pause
+    exit /b 1
+)
 
-echo Creating virtual environment...
-python -m venv venv
-
-echo Installing dependencies...
-call venv\Scripts\activate.bat
-pip install --quiet --upgrade pip
-pip install --quiet -r requirements.txt
+echo Setting up StockBot. This takes a minute or two...
+python -m venv venv || goto failed
+venv\Scripts\python -m pip install --quiet --upgrade pip || goto failed
+venv\Scripts\python -m pip install --quiet -r requirements.txt || goto failed
 
 echo.
-echo Setup complete!
-echo.
-echo HOW TO RUN:
+echo Ready. Start StockBot with:
 echo   venv\Scripts\activate
-echo   python main.py            (full scheduler mode)
-echo   python main.py --once     (single scan)
-echo   python main.py --ticker RELIANCE
-echo.
+echo   python main.py
 pause
+exit /b 0
+
+:failed
+echo.
+echo Setup did not finish. Check your internet connection and run setup.bat again.
+pause
+exit /b 1

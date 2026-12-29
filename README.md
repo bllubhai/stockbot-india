@@ -9,6 +9,12 @@ computer. No paid services, no API keys, no broker login.
 > not yet proved that it beats a simple index fund. The Scoreboard shows its record,
 > losses included.
 
+![The Discover page: one stock at a time, stamped BUY, with the reasons and what to watch out for](docs/discover.png)
+
+![The My stocks page: a stock you own, stamped SELL, with the reason](docs/my-stocks.png)
+
+*The companies in these pictures are invented.*
+
 ---
 
 ## Start it
@@ -93,10 +99,11 @@ python3 main.py
 
 On Windows run `setup.bat`, then `venv\Scripts\activate`, then `python main.py`.
 
-For the one-word command on a Mac, this line belongs in `~/.zshrc`:
+For the one-word command on a Mac, add this line to `~/.zshrc`. Change the folder if yours is
+somewhere else:
 
 ```bash
-alias stockbot="cd ~/Desktop/Projects/stockbot && source venv/bin/activate && python3 main.py --all"
+alias stockbot="cd ~/Desktop/StockBot/stockbot && source venv/bin/activate && python3 main.py --all"
 ```
 
 ---

@@ -12,7 +12,7 @@ On **Windows** use `python` instead of `python3`, and `venv\Scripts\activate` in
 
 ## Without the shortcut
 
-First: `cd ~/Desktop/Projects/stockbot` and `source venv/bin/activate`.
+First go to StockBot's folder, for example `cd ~/Desktop/StockBot/stockbot`, and run `source venv/bin/activate`.
 
 | Command | What it does |
 |---|---|

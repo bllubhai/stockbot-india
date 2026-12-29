@@ -10,7 +10,6 @@ bought, and says KEEP, WATCH or SELL. `README.md` explains it to users.
 - **Any size** of company may be a BUY. Small or hard-to-sell ones get a clear warning.
 - They invest **long term** and do not know when to sell, so StockBot must say it.
 - Alerts appear **only inside the app**. Nothing runs in the background after closing it.
-- The voice assistant was removed for good.
 - The page has the dark share-certificate look. `stockbot` updates, prints, opens the page.
 - "Buy" only records a purchase. No broker login, no orders, ever.
 
